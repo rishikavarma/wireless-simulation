@@ -46,9 +46,6 @@ class BucketInput(nn.Module):
         if self.direct:
             direct = torch.stack([tokens[:, :, p] for p, _ in self.direct], -1)
             absent = ~torch.isfinite(direct)
-            for j, (_, name) in enumerate(self.direct):
-                if name == 'base_rtt':
-                    direct[:, :, j] = torch.log1p(torch.clamp_min(direct[:, :, j], 0))
             direct = torch.where(absent, self.direct_mean, direct)
             direct = (direct-self.direct_mean)/self.direct_scale
             x = x+self.direct_projection(torch.cat([direct, absent.float()], -1))

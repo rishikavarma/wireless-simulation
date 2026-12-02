@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import random
@@ -51,6 +52,24 @@ def atomic_json(path: Path, value: object) -> None:
     temporary.replace(path)
 
 
+def is_excluded_feature(name: str) -> bool:
+    """Exclude retired features, including those in previously generated datasets."""
+    base = name.removesuffix('_bucket')
+    return (base in ('event_harq_process_last', 'last_rtt_sample', 'minrtt', 'min_rtt',
+                    'bsr_dl_report_count', 'bsr_dl_level_max', 'bsr_dl_level_mean',
+                    'event_ue_ctrl_rx_bsr_count',
+                    'event_dl_rlc_tx_drop_sequence_number_last',
+                    'event_ul_rlc_tx_drop_sequence_number_last') or
+            name == 'base_rtt' or
+            base == 'path_age_s' or base.startswith('path_') or
+            base.endswith('_harq_id_mean') or
+            (base.startswith(('event_dl_', 'event_ul_')) and
+             base.endswith('_sequence_number_last')) or
+            (base.startswith(('tb_dl_tx_', 'tb_ul_tx_')) and
+             base.endswith(('_sinr_db_mean', '_tbler_mean', '_crc_pass_model_mean'))) or
+            base in ('tb_dl_rx_ndi_mean', 'tb_ul_rx_ndi_mean'))
+
+
 def schema(dataset: Path, selected_features: set[str] | None = None):
     index = json.loads((dataset/'dataset-index.json').read_text())
     if index.get('format') != 'sharded-npz-v1':
@@ -65,18 +84,28 @@ def schema(dataset: Path, selected_features: set[str] | None = None):
     names = list(index['feature_names'])
     if len(names) != len(set(names)):
         raise ValueError('duplicate token feature names')
+    token_mode = index.get('tokenization', {}).get('mode')
+    if token_mode == 'fixed' and not {'base_rtt_bucket', 'base_rtt'}.intersection(names):
+        raise ValueError('fixed-token dataset must include base_rtt')
+    if token_mode == 'rtt' and 'base_rtt_bucket' in names:
+        raise ValueError('RTT-token dataset must omit base_rtt; regenerate the dataset')
     boundaries = json.loads((dataset/'dataset-boundaries.json').read_text())
     bucket = [(position, name, len(boundaries[name[:-7]]) + 1)
-              for position, name in enumerate(names) if name.endswith('_bucket')]
+              for position, name in enumerate(names)
+              if name.endswith('_bucket')]
     if selected_features is not None:
-        unknown = selected_features - {name for _, name, _ in bucket}
+        present = {name for name in names if name.endswith('_bucket')}
+        unknown = selected_features - present
         if unknown:
             raise ValueError('selected bucket features are absent: ' + ', '.join(sorted(unknown)))
         bucket = [row for row in bucket if row[1] in selected_features]
+    else:
+        bucket = [row for row in bucket if not is_excluded_feature(row[1])]
     if not bucket:
         raise ValueError('dataset has no bucketized features')
     direct = [(position, name) for position, name in enumerate(names)
-              if not name.endswith('_bucket')]
+              if not name.endswith('_bucket') and
+              (selected_features is not None or not is_excluded_feature(name))]
     return index, names, bucket, direct, context, horizon
 
 
@@ -207,6 +236,30 @@ def fit_input_stats(dataset, index, validation, bucket, direct, batch_size,
     return input_stats(batches(dataset, index, 'train', validation, batch_size,
                                None, count, 0, names),
                        index['context'], bucket, direct)
+
+
+def input_stats_signature(dataset, index, validation, bucket, direct):
+    """Identify the finalized schema and split used to compute reusable stats."""
+    return dict(
+        indexSha256=hashlib.sha256((dataset/'dataset-index.json').read_bytes()).hexdigest(),
+        boundariesSha256=hashlib.sha256((dataset/'dataset-boundaries.json').read_bytes()).hexdigest(),
+        validationRuns=sorted(validation),
+        bucketFeatures=[name for _, name, _ in bucket],
+        directFeatures=[name for _, name in direct],
+        context=int(index['context']),
+    )
+
+
+def load_input_stats(path, dataset, index, validation, bucket, direct):
+    payload = json.loads(path.read_text())
+    expected = input_stats_signature(dataset, index, validation, bucket, direct)
+    if payload.get('signature') != expected:
+        raise ValueError('precomputed input statistics do not match this dataset and split')
+    stats = payload['stats']
+    if (len(stats['median']) != len(bucket) or len(stats['mean']) != len(direct)
+            or len(stats['scale']) != len(direct)):
+        raise ValueError('precomputed input statistics have the wrong feature count')
+    return stats
 
 
 def input_stats(window_batches, context_length, bucket, direct):
@@ -359,12 +412,12 @@ def baseline(context, bucket, medians):
 
 
 class Scores:
-    def __init__(self, features, horizon, cross_entropy=False, baseline_ce=False):
+    def __init__(self, features, horizon, cross_entropy=False, baseline_ce=False,
+                 zero_change=False):
         # cross_entropy: also score the model's CE; baseline_ce: score baseline CE too.
         self.names = [name for _, name, _ in features]
-        self.methods = ('model', 'persistence', 'context_mean')
-        self.sq = {method: np.zeros((len(features), horizon), dtype=np.float64)
-                   for method in self.methods}
+        self.methods = (('model', 'persistence', 'context_mean', 'zero_change') if zero_change
+                        else ('model', 'persistence', 'context_mean'))
         self.abs = {method: np.zeros((len(features), horizon), dtype=np.float64)
                     for method in self.methods}
         self.exact = {method: np.zeros((len(features), horizon), dtype=np.int64)
@@ -373,25 +426,19 @@ class Scores:
                            for method in self.methods}
         self.count = np.zeros((len(features), horizon), dtype=np.int64)
         self.total = np.zeros((len(features), horizon), dtype=np.int64)
-        # squared error of the model's expected bucket (the MSE-optimal point estimate)
-        self.sq_expected = np.zeros((len(features), horizon), dtype=np.float64)
         self.baseline_ce = baseline_ce
         self.ce = ({method: np.zeros((len(features), horizon), dtype=np.float64)
                     for method in self.methods} if cross_entropy else None)
 
-    def add(self, values, model, persistence, context_mean, bucket, expected=None):
+    def add(self, values, model, persistence, context_mean, bucket, zero_change=None):
         for j, (position, _, _) in enumerate(bucket):
             truth = values[:, :, position]
             valid = np.isfinite(truth)
             self.count[j] += valid.sum(axis=0)
             self.total[j] += len(truth)
-            if expected is not None:
-                diff = expected[:, :, j]-np.where(valid, truth, 0)
-                self.sq_expected[j] += np.where(valid, diff**2, 0).sum(axis=0)
-            for method, prediction in zip(self.methods,
-                                          (model, persistence, context_mean)):
+            predictions = (model, persistence, context_mean) + ((zero_change,) if zero_change is not None else ())
+            for method, prediction in zip(self.methods, predictions):
                 diff = prediction[:, :, j]-np.where(valid, truth, 0)
-                self.sq[method][j] += np.where(valid, diff**2, 0).sum(axis=0)
                 self.abs[method][j] += np.where(valid, np.abs(diff), 0).sum(axis=0)
                 self.exact[method][j] += (valid & (diff == 0)).sum(axis=0)
                 self.within_one[method][j] += (valid & (np.abs(diff) <= 1)).sum(axis=0)
@@ -418,8 +465,7 @@ class Scores:
         total = int(self.count.sum())
         result = {}
         for method in self.methods:
-            entry = dict(mse=float(self.sq[method].sum()/total),
-                         mae=float(self.abs[method].sum()/total),
+            entry = dict(mae=float(self.abs[method].sum()/total),
                          meanBucketIndexError=float(self.abs[method].sum()/total),
                          withinOneBucket=float(self.within_one[method].sum()/total),
                          exact=float(self.exact[method].sum()/total),
@@ -427,23 +473,24 @@ class Scores:
             if self.ce is not None and (method == 'model' or self.baseline_ce):
                 entry['crossEntropy'] = float(self.ce[method].sum()/total)
             result[method] = entry
-        result['model']['expectedValueMse'] = float(self.sq_expected.sum()/total)
         return result
 
     def skill_report(self):
         """Per-feature skill relative to persistence (point-5 metric); macro-averaged."""
         report = dict(
             bucketIndexError=self.skill_summary(self.skill(self.per_feature(self.abs['model']),
-                                                        self.per_feature(self.abs['persistence']))),
-            mseArgmax=self.skill_summary(self.skill(self.per_feature(self.sq['model']),
-                                                    self.per_feature(self.sq['persistence']))),
-            mseExpected=self.skill_summary(self.skill(self.per_feature(self.sq_expected),
-                                                      self.per_feature(self.sq['persistence']))))
+                                                        self.per_feature(self.abs['persistence']))))
         if self.ce is not None and self.baseline_ce:
             report['crossEntropyVsPersistenceTable'] = self.skill_summary(self.skill(
                 self.per_feature(self.ce['model']), self.per_feature(self.ce['persistence'])))
             report['crossEntropyVsContextMeanTable'] = self.skill_summary(self.skill(
                 self.per_feature(self.ce['model']), self.per_feature(self.ce['context_mean'])))
+            if 'zero_change' in self.methods:
+                report['crossEntropyVsZeroChangeTable'] = self.skill_summary(self.skill(
+                    self.per_feature(self.ce['model']), self.per_feature(self.ce['zero_change'])))
+        if 'zero_change' in self.methods:
+            report['bucketIndexErrorVsZeroChange'] = self.skill_summary(self.skill(
+                self.per_feature(self.abs['model']), self.per_feature(self.abs['zero_change'])))
         return report
 
 
@@ -456,8 +503,10 @@ def fit_transition_tables(dataset, index, validation, bucket, stats, count, name
     persistence does on most features. Add-alpha smoothing; training data only.
     """
     horizon = index['future']
+    zero = zero_change_indices(dataset, index, bucket)
+    methods = ('persistence', 'context_mean', 'zero_change') if zero is not None else ('persistence', 'context_mean')
     counts = {method: [np.zeros((horizon, c, c), dtype=np.float64) for _, _, c in bucket]
-              for method in ('persistence', 'context_mean')}
+              for method in methods}
     steps = np.arange(horizon)[None, :]
     for values in batches(dataset, index, 'train', validation, batch_size,
                           limit, count, seed, names):
@@ -470,7 +519,10 @@ def fit_transition_tables(dataset, index, validation, bucket, stats, count, name
             if not valid.any():
                 continue
             actual = np.where(valid, truth, 0).astype(np.int64)
-            for method, point in (('persistence', last), ('context_mean', mean)):
+            points = [('persistence', last), ('context_mean', mean)]
+            if zero is not None:
+                points.append(('zero_change', np.broadcast_to(zero, last.shape)))
+            for method, point in points:
                 flat = (steps*classes*classes + point[:, None, j].astype(np.int64)*classes + actual)
                 counts[method][j] += np.bincount(flat[valid], minlength=horizon*classes*classes
                                                  ).reshape(horizon, classes, classes)
@@ -483,14 +535,23 @@ def fit_transition_tables(dataset, index, validation, bucket, stats, count, name
     return tables
 
 
+def zero_change_indices(dataset, index, bucket):
+    if index.get('tokenization', {}).get('mode') != 'delta-bucket':
+        return None
+    boundaries = json.loads((dataset/'dataset-boundaries.json').read_text())
+    return np.asarray([np.searchsorted(boundaries[name[:-7]], 0., side='right')
+                       for _, name, _ in bucket], dtype=np.int64)
+
+
 def score_model(model, dataset, index, validation, split, batch_size, limit,
                 count, names, bucket, stats, device, seed, baseline_tables=None,
                 windows=None):
     """Score on a split; ``windows`` (array) overrides the dataset reader (sanity checks)."""
     model.eval()
+    zero = zero_change_indices(dataset, index, bucket)
     scores = Scores(bucket, model.horizon, cross_entropy=True,
-                    baseline_ce=baseline_tables is not None)
-    indices = torch.arange(max(c for _, _, c in bucket), device=device)
+                    baseline_ce=baseline_tables is not None,
+                    zero_change=zero is not None)
     source = (windows[i:i+batch_size] for i in range(0, len(windows), batch_size)) \
         if windows is not None else batches(dataset, index, split, validation,
                                             batch_size, limit, count, seed, names)
@@ -501,13 +562,13 @@ def score_model(model, dataset, index, validation, split, batch_size, limit,
             tensor = torch.from_numpy(np.ascontiguousarray(context)).to(device)
             logits = model(tensor)
             predictions = np.stack([head.argmax(-1).cpu().numpy() for head in logits], -1)
-            expected = np.stack([(head.softmax(-1)*indices[:head.shape[-1]]).sum(-1).cpu().numpy()
-                                 for head in logits], -1)
             last, avg = baseline(context, bucket, stats['median'])
+            zero_prediction = (np.broadcast_to(zero, predictions.shape) if zero is not None
+                               else None)
             scores.add(future, predictions,
                        np.repeat(last[:, None, :], model.horizon, axis=1),
                        np.repeat(avg[:, None, :], model.horizon, axis=1), bucket,
-                       expected=expected)
+                       zero_change=zero_prediction)
             steps = np.arange(model.horizon)[None, :]
             for j, (position, _, classes) in enumerate(bucket):
                 truth = future[:, :, position]
@@ -519,7 +580,10 @@ def score_model(model, dataset, index, validation, split, batch_size, limit,
                 model_nll = model_nll.reshape(actual.shape).cpu().numpy()
                 scores.ce['model'][j] += np.where(valid, model_nll, 0).sum(axis=0)
                 if baseline_tables is not None:
-                    for method, point in (('persistence', last), ('context_mean', avg)):
+                    points = [('persistence', last), ('context_mean', avg)]
+                    if zero is not None:
+                        points.append(('zero_change', np.broadcast_to(zero, last.shape)))
+                    for method, point in points:
                         table = baseline_tables[method][j]
                         baseline_nll = table[steps, point[:, None, j].astype(np.int64), actual]
                         scores.ce[method][j] += np.where(valid, baseline_nll, 0).sum(axis=0)
@@ -536,7 +600,6 @@ def write_results(out: Path, scores: Scores, bucket, index: dict,
         perFeatureSkill=scores.skill_report(),
         primaryMetric='meanBucketIndexError',
         bucketIndexErrorDefinition='mean absolute difference between predicted (argmax) and true bucket indices; finite targets only; lower is better. withinOneBucket is the fraction with absolute bucket-index error <= 1; higher is better',
-        mseDefinition='mean squared difference of predicted (argmax) and true bucket indices; finite targets only. expectedValueMse uses the expected bucket of the predicted distribution',
         crossEntropyDefinition='mean negative log probability of the true bucket. Baselines use empirical P(true bucket | baseline point prediction, horizon) tables fitted on training windows (add-0.5 smoothing)',
         skillDefinition='per-feature 1 - model/baseline (baseline = persistence unless stated); features whose baseline score is ~0 are excluded; summarized by median, mean clipped at -1, and fraction of features beating the baseline',
         baselineMissing='training-set median bucket if last context token or whole context is missing'))
@@ -545,25 +608,21 @@ def write_results(out: Path, scores: Scores, bucket, index: dict,
 
     def per(table, j, count):
         return table[j].sum()/count if count else nan
-    skill_mse = scores.skill(scores.per_feature(scores.sq['model']),
-                             scores.per_feature(scores.sq['persistence']))
     skill_bucket = scores.skill(scores.per_feature(scores.abs['model']),
                                 scores.per_feature(scores.abs['persistence']))
-    skill_exp = scores.skill(scores.per_feature(scores.sq_expected),
-                             scores.per_feature(scores.sq['persistence']))
     skill_ce = (scores.skill(scores.per_feature(scores.ce['model']),
                              scores.per_feature(scores.ce['persistence']))
                 if scores.ce is not None and scores.baseline_ce else np.full(len(bucket), nan))
-    with (out/'feature-mse.csv').open('w', newline='') as file:
+    for old in ('feature-mse.csv', 'horizon-mse.csv'):
+        (out/old).unlink(missing_ok=True)
+    with (out/'feature-bucket-error.csv').open('w', newline='') as file:
         writer = csv.writer(file)
         writer.writerow(['feature','classes','observed_targets','missing_fraction',
-                         'model_bucket_index_error','persistence_bucket_index_error','context_mean_bucket_index_error',
-                         'model_within_one_bucket','persistence_within_one_bucket','context_mean_within_one_bucket',
+                         *[f'{method}_bucket_index_error' for method in methods],
+                         *[f'{method}_within_one_bucket' for method in methods],
                          'skill_bucket_index_error',
-                         'model_mse','persistence_mse','context_mean_mse',
-                         'model_exact','persistence_exact','context_mean_exact',
-                         'model_cross_entropy','persistence_cross_entropy','context_mean_cross_entropy',
-                         'model_expected_value_mse','skill_mse_argmax','skill_mse_expected',
+                         *[f'{method}_exact' for method in methods],
+                         *[f'{method}_cross_entropy' for method in methods],
                          'skill_cross_entropy'])
         for j, (_, name, classes) in enumerate(bucket):
             count = scores.count[j].sum()
@@ -572,20 +631,10 @@ def write_results(out: Path, scores: Scores, bucket, index: dict,
                 *[per(scores.abs[method], j, count) for method in methods],
                 *[per(scores.within_one[method], j, count) for method in methods],
                 skill_bucket[j],
-                *[per(scores.sq[method], j, count) for method in methods],
                 *[per(scores.exact[method], j, count) for method in methods],
                 *[per(scores.ce[method], j, count) if scores.ce is not None
                   and (method == 'model' or scores.baseline_ce) else nan for method in methods],
-                per(scores.sq_expected, j, count), skill_mse[j], skill_exp[j], skill_ce[j]])
-    with (out/'horizon-mse.csv').open('w', newline='') as file:
-        writer = csv.writer(file)
-        writer.writerow(['horizon_step','method','mse','observed_targets'])
-        for step in range(scores.count.shape[1]):
-            count = scores.count[:, step].sum()
-            for method in scores.methods:
-                writer.writerow([step+1, method,
-                                 scores.sq[method][:, step].sum()/count if count else math.nan,
-                                 int(count)])
+                skill_ce[j]])
     with (out/'horizon-bucket-error.csv').open('w', newline='') as file:
         writer = csv.writer(file)
         writer.writerow(['horizon_step','method','mean_bucket_index_error',
@@ -637,11 +686,14 @@ def plot_results(out: Path, scores: Scores, history: list[dict] | None = None):
     y = np.arange(n)
     height = max(7, .27*n)
     fig, ax = plt.subplots(figsize=(12, height))
-    colors = dict(model='#205b91', persistence='#d87931', context_mean='#619f73')
-    for offset, method in zip((-.26, 0, .26), scores.methods):
+    colors = dict(model='#205b91', persistence='#d87931', context_mean='#619f73',
+                  zero_change='#8a6db1')
+    width = .8 / len(scores.methods)
+    for j, method in enumerate(scores.methods):
+        offset = (j-(len(scores.methods)-1)/2)*width
         error = np.divide(scores.abs[method].sum(axis=1), scores.count.sum(axis=1),
                         out=np.full(n, np.nan), where=scores.count.sum(axis=1)>0)
-        ax.barh(y+offset, error[order], height=.25, label=method.replace('_',' '),
+        ax.barh(y+offset, error[order], height=width*.9, label=method.replace('_',' '),
                 color=colors[method])
     ax.set_yticks(y, labels)
     ax.set_xlabel('Mean absolute bucket-index error (lower is better)')
@@ -710,8 +762,8 @@ def train(args):
     output = args.output.resolve()
     if output == dataset or output.is_relative_to(dataset):
         raise ValueError('output must be outside the input dataset')
-    if args.architecture != 'transformer' and args.target != 'absolute':
-        raise ValueError('MLP and LSTM baselines predict absolute bucket classes')
+    if args.architecture != 'transformer' and args.target == 'delta':
+        raise ValueError('MLP and LSTM baselines require direct class targets')
     selected_features = None
     if args.bucket_features is not None:
         selected = json.loads(args.bucket_features.read_text())
@@ -721,6 +773,9 @@ def train(args):
             raise ValueError('bucket feature selection must be a nonempty unique name list')
         selected_features = set(selected)
     index, names, bucket, direct, context, horizon = schema(dataset, selected_features)
+    is_delta_dataset = index.get('tokenization', {}).get('mode') == 'delta-bucket'
+    if (args.target == 'delta-bucket') != is_delta_dataset:
+        raise ValueError('delta-bucket target requires a delta-bucket dataset, and vice versa')
     validation, cases = validation_runs(dataset, index, args.validation_fraction, args.seed)
     counts = count_windows(dataset, index, validation)
     output.mkdir(parents=True, exist_ok=True)
@@ -732,8 +787,10 @@ def train(args):
     device = torch.device('cuda' if args.device == 'auto' and torch.cuda.is_available()
                           else 'mps' if args.device == 'auto' and torch.backends.mps.is_available()
                           else 'cpu' if args.device == 'auto' else args.device)
-    stats = fit_input_stats(dataset, index, validation, bucket, direct,
-                            args.batch_size, counts['train'], names)
+    stats = (load_input_stats(args.input_stats, dataset, index, validation, bucket, direct)
+             if args.input_stats is not None else
+             fit_input_stats(dataset, index, validation, bucket, direct,
+                             args.batch_size, counts['train'], names))
     baseline_tables = fit_transition_tables(dataset, index, validation, bucket, stats,
                                             counts['train'], names, args.batch_size)
     atomic_json(output/'baseline-calibration.json', dict(
@@ -782,6 +839,7 @@ def train(args):
             saved = torch.load(latest_state, map_location='cpu', weights_only=False)
             if (saved['trial'] != trial.name or saved['target'] != args.target or
                     saved['featureNames'] != names or
+                    saved.get('bucketFeatures') != [name for _, name, _ in bucket] or
                     saved['dataset'] != str(dataset)):
                 raise ValueError('resume checkpoint does not match this training run')
             model.load_state_dict(saved['model'])
@@ -836,8 +894,7 @@ def train(args):
             history.append(dict(epoch=epoch, trainLoss=train_loss/steps,
                                 validationBucketIndexError=criterion,
                                 validationWithinOneBucket=summary['withinOneBucket'],
-                                validationCE=summary['crossEntropy'], validationMSE=summary['mse'],
-                                validationExpectedMSE=summary['expectedValueMse'],
+                                validationCE=summary['crossEntropy'],
                                 validationExact=summary['exact'],
                                 learningRate=optimizer.param_groups[0]['lr']))
             print(trial.name, 'epoch', epoch, 'validation bucket error', round(criterion, 4),
@@ -849,12 +906,14 @@ def train(args):
                 best_temp = checkpoint.with_suffix('.pt.tmp')
                 torch.save(dict(state=model.state_dict(), trial=asdict(trial), target=args.target,
                                 architecture=args.architecture, stats=stats,
-                                names=names, context=context, horizon=horizon,
+                                names=names, bucketFeatures=[name for _, name, _ in bucket],
+                                context=context, horizon=horizon,
                                 epoch=epoch, validationBucketIndexError=criterion), best_temp)
                 best_temp.replace(checkpoint)
             latest_temp = latest_state.with_suffix('.pt.tmp')
             torch.save(dict(epoch=epoch, trial=trial.name, target=args.target,
                             dataset=str(dataset), featureNames=names,
+                            bucketFeatures=[name for _, name, _ in bucket],
                             model=model.state_dict(), optimizer=optimizer.state_dict(),
                             scheduler=scheduler.state_dict(), torchRng=torch.get_rng_state(),
                             cudaRng=(torch.cuda.get_rng_state_all()
@@ -898,8 +957,10 @@ def main():
                         default=['w256'])
     parser.add_argument('--bucket-features', type=Path, default=None,
                         help='JSON list or selectedFeatures object of bucket names to predict')
-    parser.add_argument('--target', choices=('delta', 'absolute'), default='delta',
-                        help='delta: heads score the offset from the last observed bucket')
+    parser.add_argument('--input-stats', type=Path, default=None,
+                        help='precomputed training-only input statistics from the same dataset and split')
+    parser.add_argument('--target', choices=('delta', 'absolute', 'delta-bucket'), default='delta',
+                        help='delta: offset from last absolute bucket; delta-bucket: direct raw-change bucket class')
     parser.add_argument('--resume', action='store_true',
                         help='continue from the last completed epoch in the output directory')
     parser.add_argument('--architecture', choices=('transformer', 'mlp', 'lstm'),

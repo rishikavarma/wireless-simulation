@@ -103,7 +103,7 @@
     "tokenFixedS": 0.1,
     "tokenMinS": 0.005,
     "tokenAggregate": "weighted",
-    "tokenRttColumn": "minrtt",
+    "tokenRttColumn": "base_rtt",
     "tokenRttLock": false,
     "tokenRttSecondsPerUnit": 0.1
   },

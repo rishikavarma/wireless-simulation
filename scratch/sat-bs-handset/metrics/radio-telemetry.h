@@ -29,6 +29,12 @@ private:
     /** Log control message types and BSR level vectors. */
     void Control(std::string event, uint64_t imsi, SfnSf slot, uint16_t cell,
                  uint16_t rnti, uint8_t bwp, Ptr<const NrControlMessage> msg);
+    /** Record the UE PHY's generated wideband downlink CQI value. */
+    void DlCqi(uint64_t imsi, uint8_t bwp, uint16_t rnti, uint8_t cqi,
+               uint8_t mcs, uint8_t rank);
+    /** Record a DL data grant actually addressed to this UE at its PHY. */
+    void DlDciRx(uint64_t imsi, SfnSf slot, uint16_t cell, uint16_t rnti,
+                 uint8_t bwp, Ptr<const NrControlMessage> msg);
     /** Record one actual data allocation and optional serialized MAC bytes. */
     void Tx(bool dl, uint32_t rbPerRbg, uint32_t rbCount,
             Ptr<const PacketBurst> burst, std::shared_ptr<DciInfoElementTdma> dci);
@@ -36,11 +42,11 @@ private:
     void Rx(bool dl, RxPacketTraceParams p);
     /** Log simulated MAC PDU bytes that passed the analytical decoder. */
     void MacRx(bool dl, Ptr<const Packet> packet, uint16_t rnti, bool corrupt);
-    /** Record bounded NTN overlap adjustment in nanoseconds. */
-    void Boundary(bool dl, Time overlap);
+    /** Record bounded NTN overlap with its stable UE or shared gNB receiver. */
+    void Boundary(bool dl, uint32_t receiverIndex, uint8_t bwp, Time overlap);
     /** Log generated HARQ ACK/NACK. */
     void Harq(bool dl, uint16_t rnti, uint8_t process, bool ack);
-    /** Record PDCP/RLC sequence numbers, PDU sizes, SDU volume and delivered throughput. */
+    /** Record PDCP sequence numbers, PDU sizes, SDU volume and delivered throughput. */
     void Pdu(bool pdcp, bool dl, bool tx, uint16_t rnti, uint8_t lcid, Ptr<const Packet> packet);
     /** Measure DL SDU completion delay across the RLC service, using the PDCP sender tag. */
     void PdcpRx(bool dl, uint16_t rnti, uint8_t lcid, uint32_t bytes, uint64_t delayNs);

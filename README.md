@@ -30,9 +30,8 @@ Git and Eigen3. From the repository root:
 bash scripts/setup.sh
 ```
 
-Setup first installs the Python requirements, including PyTorch, Transformers,
-and Chronos. Without a GPU it uses the CPU PyTorch wheel and downloads the
-`amazon/chronos-t5-tiny` weights. It then pins ns-3.48 and NR v5.1, applies the versioned
+Setup first installs the Python requirements, including PyTorch. Without a GPU
+it uses the CPU PyTorch wheel. It then pins ns-3.48 and NR v5.1, applies the versioned
 [`patches/`](patches/), links the scenario into ns-3, builds it and runs a smoke
 check. Use `--skip-deps` to skip package installation or `--skip-verify` to skip
 the smoke run. `NS3_DIR` selects another upstream checkout for setup.
@@ -161,10 +160,11 @@ not delete unrelated experiments. Source/model changes still require a restart.
 
 `--profile-count`, `--replicates` and `--design-seed` override planning defaults.
 The full preset aggregates tokens at RTT scale (`tokenMode: "rtt"` in
-`scripts/dataset/full_dataset.json`; `base_rtt` is the model-facing alias of the
-window RTT), so the window count depends on each run and `--describe` reports
+`scripts/dataset/full_dataset.json`; measured `base_rtt` sizes TCP windows but
+is omitted from their model features), so the window count depends on each run and `--describe` reports
 `windows: null`. TCP uses the measured socket minimum RTT; UDP uses twice the
-latest completed one-second mean DL PDCP SDU delay (`pdcp_2xdelay`). To get fixed
+latest completed one-second mean DL PDCP SDU delay (`pdcp_2xdelay`). Fixed
+tokens retain and bucketize `base_rtt`. To get fixed
 100 ms tokens for every profile, pass a design file with `"tokenMode": "fixed"`
 via `--design-file`. `--target-windows` plans a profile count from fixed-token
 window arithmetic and is therefore rejected under RTT tokens; with a fixed-token
@@ -192,10 +192,10 @@ A stopped token command resumes from `stream-progress.json`; keep the same batch
 and calibration sizes. Streaming does not produce the raw-data comparison plots
 or report.
 
-### Large campaigns on TACC
+### Large campaigns on TACC; GPU training on GenAI-ECE
 
-Multi-node GCP collection is retired. For large dataset generation and UNUM
-training, use the TACC helpers:
+Multi-node GCP collection is retired. Run simulation, tokenization, and
+training-data preparation on TACC:
 
 ```bash
 bash scripts/tacc/sync.sh
@@ -203,10 +203,16 @@ bash scripts/tacc/sync.sh
 bash scripts/tacc/satellite_study.sh info
 bash scripts/tacc/satellite_study.sh setup
 ACCOUNT=<allocation> bash scripts/tacc/satellite_study.sh pilot
-ACCOUNT=<allocation> bash scripts/tacc/satellite_study.sh train
+DATASET=<finalized-windows-directory> ACCOUNT=<allocation> bash scripts/tacc/satellite_study.sh prepare-train
 ```
 
-Details, queues, and chaining are in [`scripts/tacc/README.md`](scripts/tacc/README.md).
+Then transfer the finalized datasets and train on one GenAI-ECE GPU using
+[`scripts/genai/README.md`](scripts/genai/README.md). TACC queue and campaign
+details remain in [`scripts/tacc/README.md`](scripts/tacc/README.md).
+The training plan also prepares signed change buckets from saved per-run
+continuous values and compares direct delta-bucket prediction with the existing
+absolute and bucket-offset models, MLP/LSTM baselines, and a zero-change baseline.
+It keeps the original values as model inputs and preserves the same window split.
 Local single-host streaming with `run_dataset.py --stream` remains supported for
 smaller campaigns.
 
@@ -358,14 +364,16 @@ seed, measurement definitions, metric-extractor hashes, and raw/cache checksums.
 It keeps original run identities and provenance; immutable raw traces are
 hard-linked where possible. Changed physical models require fresh simulations.
 
-The transport CSV and full dataset also export four causal progress features:
+The transport CSV records four causal progress diagnostics. Prediction tokens retain
+the first three; RTT-update age and the RTT-update counter remain in raw TCP traces
+for diagnostics but are excluded from token features:
 
 | Feature | Meaning |
 |---|---|
 | `tcp_pending_bytes` | TCP bytes queued or awaiting acknowledgment |
 | `tcp_ack_age_s` | Time since forward ACK progress; missing before the first observed advance |
 | `tcp_no_progress_s` | Time continuously backlogged without ACK progress; zero when idle |
-| `tcp_rtt_update_age_s` | Time since a changed positive `LastRTT` trace value; this does not count every RTT sample |
+| `tcp_rtt_update_age_s` | Raw diagnostic: time since a changed positive `LastRTT` trace value; this does not count every RTT sample |
 
 These fields are missing for UDP. Use backlog and progress together: silence from
 an idle IoT/RPC flow is not an outage. Whole-run total outage time is a retrospective
@@ -586,13 +594,34 @@ additional execution step or a new ns-3 dependency.
 ## Processing and outputs
 
 Outputs include configurations, raw traces, execution logs, per-run summaries,
-metric audits, source hashes, and train/test archives. New collections have **84 transport
-features** (73 legacy heads, four TCP progress heads, and seven explicit TCP
-measurements) plus **177 primary-UE radio/KPI token features** when physical traces
-are available. The independent **28-feature one-second radio/KPI tensor** remains
+metric audits, source hashes, and train/test archives. New RTT-token collections
+have **219 model fields**; fixed-token collections have **220** because they also
+bucketize `base_rtt`. These counts include the transport, primary-UE radio/KPI,
+and SINR fields. Each direction has one token SINR head: the mean of PHY reports
+inside the token, carrying the last observed token mean through tokens without
+reports. It is missing until the first in-token report. Receive-TB SINR remains
+in the raw diagnostic trace but is no longer a separate prediction head. This
+carried value may be stale during a radio outage. PDCP sequence-number heads
+sum forward 12-bit advances per token; RLC AM sequence numbers are excluded because retransmissions can reuse
+them. These heads may duplicate information in PDCP/RLC counts and bytes, TCP
+progress, HARQ NACKs, and decode failures; this has not been tested by ablation.
+NTN receive-boundary overlap records now identify the UE receiver for downlink
+events and the shared gNB receiver for uplink events; the latter is cell context,
+not a per-UE outcome. An overlap is a bounded timing adjustment, not a decode
+failure; its count and maximum may expose scheduling alignment pressure.
+BSR fields describe uplink UE reports only. Transport-block token
+summaries retain NDI only at transmission
+and TBLER and modeled decode success only at reception, matching the
+fields supplied by the respective trace callbacks. The independent **28-feature
+one-second radio/KPI tensor** remains
 available for interval analysis (historical collections had 23). Splits hold out entire
 RNG replicates (150 training / 50 test runs in the comparison preset); quantile
 boundaries are fit only on training data. TCP-only observations remain **NaN for UDP**.
+Nonnegative quantity heads (throughput, loss, rates, byte/event counts, and
+receive TBLER) now reserve bucket zero for exact zero and fit remaining
+quantiles on positive training values. This also separates rare positive events
+when ordinary quantiles would collapse to a zero boundary. Existing boundaries,
+archives, and model results retain the older encoding until rebuilt and retrained.
 Older fixed-time archives predating these additions had 77 features.
 
 The full preset retains weak startup links, visibility gaps, failed connections,
@@ -606,8 +635,9 @@ configured sockets. Per-run socket policy and byte limits are saved in the
 manifest and configuration; both policies retain finite buffers.
 
 `RLC_TX_DROP` events and four per-interval RLC queue-drop counters record actual
-rejected SDUs/bytes by direction. They also appear in the radio tensor, alongside
-path visibility. These are RLC transmit-queue drops, not all network losses.
+rejected SDUs/bytes by direction. Token features retain the directional event
+counts and byte sums; the equivalent KPI counters remain in raw telemetry and
+analysis only. These are RLC transmit-queue drops, not all network losses.
 `dataset-outcomes.json` retains each run's exit/application label; analysis adds
 delivery, visibility and overflow summaries. Exit 1 is a completed application
 failure and stays in both splits. Simulator crashes are retained for
@@ -654,8 +684,8 @@ native ns-3 VoIP, CBR, OnOff and iperf-style bulk traffic. They support TCP or
 UDP; TCP congestion control is selected with `application.tcpVariant`.
 Stationary background UEs can use either relay while sharing the gNB scheduler.
 
-Telemetry includes TCP socket signals, per-UE geometry/timing, SINR, MCS,
-analytical TB decode outcomes, HARQ ACK/NACK, BSR, RACH/RRC events, RLC/PDCP
+Telemetry includes TCP socket signals, SINR, MCS,
+analytical TB decode outcomes, HARQ ACK/NACK, BSR, RACH/RRC events, PDCP
 sequence numbers, and seven interval KPIs. Optional MAC payload dumps expose
 simulated packet bytes. The PHY abstraction does not produce waveform IQ,
 DMRS samples, coded/scrambled bits, or channel-estimate arrays.
@@ -686,7 +716,7 @@ patches/                  maintained ns-3.48 / NR v5.1 changes
 scripts/setup.sh          pinned upstream setup and smoke check
 scripts/dataset/          presets, collection, processing, validation, plots and report
 scripts/tacc/             TACC sync, dataset generation, and training helpers
-scripts/models/           UNUM bucket / baseline training and comparison plots
+scripts/models/           UNUM bucket training and baseline models
 experiments/queue-calibration/ maintained capacity/RTT calibration and reference
 local/reports/            ignored result and investigation write-ups
 local/slides/             ignored slide decks, notes and previews

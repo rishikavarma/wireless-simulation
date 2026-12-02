@@ -37,7 +37,6 @@ class UeTcpClient : public Application
 
     void Setup(Ipv4Address serverAddr, uint16_t serverPort, const UeWorkloadConfig& cfg);
     void SetTcpTrace(const std::string& path);
-    void SetPhyMetrics(Ptr<NrPhyMetricsCollector> phy);
     void SetRecordWindow(Time start, Time end);
 
     bool Connected() const;

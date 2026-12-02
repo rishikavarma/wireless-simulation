@@ -50,18 +50,26 @@ def profiles():
  assert len(result)==50,len(result)
  return result
 
-def plan(out,stem,settings=None):
+def plan(out,stem,settings=None,run_list=None):
  settings=settings or dataset_presets.settings()
  out.mkdir(parents=True,exist_ok=True)
  if (out/'manifest.json').exists():raise SystemExit('manifest already exists; use --run to resume')
  mark_experiment(out,'dataset')
  selected,rejected=dataset_presets.expand_profiles(profiles(),settings)
+ requested=None
+ if run_list is not None:
+  payload=json.loads(run_list.read_text())
+  requested=payload['runs'] if isinstance(payload,dict) else payload
+  if not isinstance(requested,list) or not requested or len(set(requested))!=len(requested):
+   raise ValueError('run list must contain unique run IDs')
+  requested=set(requested)
  proofs={name:(dataset_presets.preflight(cfg) if settings['preset']=='full' else campaign_config.preflight(cfg)) for name,_,cfg in selected}
  if not all(proofs.values()):raise RuntimeError('geometry admission failed')
  runs=[]
  for rep in range(settings['replicates']):
   for name,group,cfg in selected:
    cfg=copy.deepcopy(cfg);prefix=f'{stem}-{rep}-{name}';cfg['output']['prefix']=prefix
+   if requested is not None and prefix not in requested:continue
    if (ROOT/'results'/prefix).exists():raise SystemExit(f'results exist for {prefix}; select --run-prefix')
    path=out/'configs'/(prefix+'.json');path.parent.mkdir(exist_ok=True);path.write_text(json.dumps(cfg,indent=2)+'\n')
    runs.append({'prefix':prefix,'case':name,'group':group,'replicate':rep,'rngRun':settings['rngStart']+rep,
@@ -80,6 +88,9 @@ def plan(out,stem,settings=None):
                 'receiverMobility':cfg['topology']['receiverMobility'],
                 'ueSpeedMps':cfg['topology']['ueSpeedMps'] if cfg['topology']['receiverMobility'] else 0,
                 'backgroundCount':cfg.get('background',{}).get('count',0)}})
+ if requested is not None:
+  missing=requested-{r['prefix'] for r in runs}
+  if missing:raise ValueError(f'{len(missing)} run-list IDs are absent from the planned design; first: {sorted(missing)[0]}')
  time_cfg=selected[0][2]['time']
  record_start=time_cfg['warmUp']+time_cfg['measureStart']
  record_end=time_cfg['simTime']-time_cfg['appDrain']-time_cfg['measureEnd']
@@ -91,8 +102,11 @@ def plan(out,stem,settings=None):
            'progressFeatures':{'tcp_pending_bytes':'TCP bytes queued or awaiting ACK',
               'tcp_ack_age_s':'seconds since forward TCP transmit-buffer head progress; missing before first observation',
               'tcp_no_progress_s':'seconds continuously backlogged without forward ACK progress; zero when idle',
-              'tcp_rtt_update_age_s':'seconds since a changed positive LastRTT trace value; not a packet RTT sample count'},
+              'tcp_rtt_update_age_s':'raw TCP diagnostic only: seconds since a changed positive LastRTT trace value; excluded from prediction tokens'},
            'runs':runs}
+ if run_list is not None:
+  manifest['runList']=dict(path=str(run_list.resolve()),sha256=hashlib.sha256(run_list.read_bytes()).hexdigest(),count=len(runs))
+  manifest['plannedSize']['runs']=len(runs)
  (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
  print('planned',len(runs),'runs',flush=True)
 
@@ -243,11 +257,12 @@ def main():
  p.add_argument('--clean',action='store_true',help='delete this campaign and its recorded raw outputs before replanning; omit to resume')
  p.add_argument('--preset',choices=('comparison','full'),help='comparison: 200 runs (default); full: settings in full_dataset.json')
  p.add_argument('--design-file',type=Path,help='alternate full-preset JSON settings for a new campaign')
+ p.add_argument('--run-list',type=Path,help='plan only these run IDs from the full-preset design')
  p.add_argument('--profile-count',type=int,help='full-preset profile count, including 49 switching-enabled anchors and any enabled stress profiles')
  p.add_argument('--replicates',type=int,help='matched RNG repeats per profile; comparison defaults to 4, full to 20')
  p.add_argument('--design-seed',type=int,help='seed for sampling the full-preset configurations')
  p.add_argument('--target-windows',type=int,help='increase the full-preset profile count to reach this many 20-token windows')
- p.add_argument('--token-mode',choices=('rtt','fixed'),help='full preset: RTT-scale tokens (TCP minrtt / UDP 2x PDCP delay) or fixed 100 ms tokens')
+ p.add_argument('--token-mode',choices=('rtt','fixed'),help='full preset: RTT-scale tokens (TCP base_rtt / UDP 2x PDCP delay) or fixed 100 ms tokens')
  p.add_argument('--observation-seconds',type=int,help='full preset: measured interval length, excluding warm-up and drain')
  p.add_argument('--describe',action='store_true',help='print settings and planned size without creating files or running simulations')
  p.add_argument('--run-prefix',default='full',help='unique result prefix for a fresh collection')
@@ -284,6 +299,7 @@ def main():
   except ValueError as e:p.error(str(e))
   print(json.dumps({'settings':configuration,'plannedSize':dataset_presets.planned_size(configuration)},indent=2));return
  if a.out_dir is None:p.error('--out-dir is required unless --describe is used')
+ if a.run_list is not None and a.preset not in (None,'full'):p.error('--run-list requires the full preset')
  out=a.out_dir.resolve()
  try:previous=json.loads((out/'manifest.json').read_text()) if (out/'manifest.json').exists() else {}
  except json.JSONDecodeError:
@@ -303,8 +319,11 @@ def main():
   if a.clean:
    try:clean_experiment(out,ROOT/'results','dataset')
    except ValueError as e:p.error(str(e))
-  plan(out,a.run_prefix,configuration)
+  plan(out,a.run_prefix,configuration,a.run_list)
  else:
+  if a.run_list is not None:
+   digest=hashlib.sha256(a.run_list.read_bytes()).hexdigest()
+   if digest!=previous.get('runList',{}).get('sha256'):p.error('--run-list differs from the saved campaign')
   if a.design_file:
    try:digest=hashlib.sha256(a.design_file.read_bytes()).hexdigest()
    except OSError as e:p.error(str(e))

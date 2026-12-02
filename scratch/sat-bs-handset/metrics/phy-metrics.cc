@@ -1,7 +1,6 @@
 #include "metrics/phy-metrics.h"
 
 #include "metrics/series-stats.h"
-#include "topology/bent-pipe-channel.h"
 
 #include "ns3/abort.h"
 #include "ns3/nr-gnb-phy.h"
@@ -136,7 +135,7 @@ NrPhyMetricsCollector::Connect(Ptr<NetDevice> ueNrDevice, Ptr<NetDevice> gnbDevi
         MakeCallback(&NrPhyMetricsCollector::UlTb,this).Bind(ueNrDevice));
 }
 
-/** Store a valid downlink report, update its held value, and append the timestamp/value to CSV when
+/** Store a valid downlink report and append the timestamp/value to CSV when
  * inside the recording interval.
  */
 void
@@ -149,11 +148,9 @@ NrPhyMetricsCollector::DlDataSinr(uint16_t /*cellId*/,
     {
         return;
     }
-    m_haveDl = true;
-    m_dlHeldDb = m_dlDataDb.back();
     if (m_dlTrace.is_open() && Recording(Simulator::Now()))
     {
-        m_dlTrace << Simulator::Now().GetSeconds() << ',' << m_dlHeldDb << '\n';
+        m_dlTrace << Simulator::Now().GetSeconds() << ',' << m_dlDataDb.back() << '\n';
     }
 }
 
@@ -161,13 +158,12 @@ void NrPhyMetricsCollector::UlTb(Ptr<NetDevice> ue, RxPacketTraceParams p)
 {
     if(p.m_rnti!=DynamicCast<NrUeNetDevice>(ue)->GetRrc()->GetRnti()) return;
     if(!AddSample(m_ulDb,p.m_sinr)) return;
-    m_haveUl=true;m_ulHeldDb=m_ulDb.back();
     if(m_ulTrace.is_open() && Recording(Simulator::Now()))
-        m_ulTrace<<Simulator::Now().GetSeconds()<<','<<m_ulHeldDb<<'\n';
+        m_ulTrace<<Simulator::Now().GetSeconds()<<','<<m_ulDb.back()<<'\n';
 }
 
-/** Average an uplink SINR spectrum in linear units, store it in decibels, and update held/CSV
- * values under the recording filter.
+/** Average an uplink SINR spectrum in linear units and store it in decibels under
+ * the recording filter.
  */
 void
 NrPhyMetricsCollector::UlSinr(uint64_t /*imsi*/, SpectrumValue& sinr, SpectrumValue& /*power*/)
@@ -176,38 +172,10 @@ NrPhyMetricsCollector::UlSinr(uint64_t /*imsi*/, SpectrumValue& sinr, SpectrumVa
     {
         return;
     }
-    m_haveUl = true;
-    m_ulHeldDb = m_ulDb.back();
     if (m_ulTrace.is_open() && Recording(Simulator::Now()))
     {
-        m_ulTrace << Simulator::Now().GetSeconds() << ',' << m_ulHeldDb << '\n';
+        m_ulTrace << Simulator::Now().GetSeconds() << ',' << m_ulDb.back() << '\n';
     }
-}
-
-/** Return held per-direction SINR and availability flags; suppress both while the active relay path
- * is unavailable or hidden.
- */
-HeldSinr
-NrPhyMetricsCollector::LatestSinr() const
-{
-    HeldSinr held;
-    if (m_visibility && !m_visibility->IsVisible())
-    {
-        return held;
-    }
-    held.haveDl = m_haveDl;
-    held.dlDb = m_dlHeldDb;
-    held.haveUl = m_haveUl;
-    held.ulDb = m_ulHeldDb;
-    return held;
-}
-
-/** Attach the shared relay visibility gate used to suppress stale held SINR during outages.
- */
-void
-NrPhyMetricsCollector::SetVisibility(Ptr<BentPipePropagationLossModel> visibility)
-{
-    m_visibility = visibility;
 }
 
 /** Return separate all-run statistical summaries of recorded downlink and uplink SINR samples.

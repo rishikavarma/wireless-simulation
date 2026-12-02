@@ -35,8 +35,8 @@ void DirectTraffic::Install(Ptr<Node> source, Ptr<Node> receiver, Ipv4Address de
     m_csv<<"time_s,interval_s,tx_bytes,rx_bytes,goodput_Mbps\n";
     m_event=Simulator::Schedule(start+Seconds(1),&DirectTraffic::Tick,this);
 }
-void DirectTraffic::SetMetrics(const std::string& csv,Ptr<NrPhyMetricsCollector> phy,Time start,Time end) {
-    m_metrics.OpenTcpTrace(csv);m_metrics.SetPhyMetrics(phy);m_metrics.SetRecordWindow(start,end);
+void DirectTraffic::SetMetrics(const std::string& csv,Time start,Time end) {
+    m_metrics.OpenTcpTrace(csv);m_metrics.SetRecordWindow(start,end);
     Simulator::Schedule(m_start+MilliSeconds(1),&DirectTraffic::Attach,this);
 }
 void DirectTraffic::Attach() {

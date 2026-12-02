@@ -11,8 +11,18 @@ import campaign_config
 ROOT = Path(__file__).resolve().parents[2]
 FULL_SETTINGS = Path(__file__).with_name('full_dataset.json')
 TRACE_EXPORT_HASHES = {
-    'scratch/sat-bs-handset/metrics/ue-metrics.cc': '23264e1c3c42ea9f27fb904a273c592bf5d0cb2e286886448ea1d774e52aabc5',
-    'scratch/sat-bs-handset/metrics/ue-metrics.h': '370ff15b9fe7d7e63d01463c637ad33b108fbf89476f02b48a16f0014ed1c9cb',
+    'scratch/sat-bs-handset/metrics/direct-traffic.cc': '967480df4773aedae50c47152b4b157339cb9d21d223abdd1a8bd2787fdf063e',
+    'scratch/sat-bs-handset/metrics/direct-traffic.h': '50feffbaa9dc1473c815cb6da33f472bbf20210ddc3a512fbdf03c933f374e30',
+    'scratch/sat-bs-handset/metrics/phy-metrics.cc': '33c921088a9e778b735d290ead2e82d9e537255df3bd47d61f2d98cdb3004f92',
+    'scratch/sat-bs-handset/metrics/phy-metrics.h': 'd2ab28c7861f3432e5aabfb360c883836202216e7d494878712db331b76f5c30',
+    'scratch/sat-bs-handset/metrics/radio-telemetry.cc': 'e7335c2f6d7e676f32b78c6289e17d46fd20fad47fbd49c8ed71182cd48f99fd',
+    'scratch/sat-bs-handset/metrics/radio-telemetry.h': 'd61b603fc6e2339f34e37124061c986ba6b64be1c5aafa87ea5d26684660392f',
+    'scratch/sat-bs-handset/metrics/ue-metrics.cc': '836db32a8154046c1c605416fb9b397c946bdfe2f1fa98791e4c0151f491064e',
+    'scratch/sat-bs-handset/metrics/ue-metrics.h': '89c8f61e340bf4c13b6596712e1b25e945f83898f85743bd3fb5f750dba025a9',
+    'scratch/sat-bs-handset/sat-bs-handset.cc': '2fe7832d6b2fdee684aec98385df498825a624c083c9e0ffbfa44425763a786c',
+    'scratch/sat-bs-handset/topology/nr-ntn-feeder.cc': '6b7e374cc98dd94aa01d83be08ef00be380aab6373f1c43369d8183a2a718276',
+    'scratch/sat-bs-handset/ue/ue-tcp-client.cc': 'cc229185367b17963dba843dc8103559dad088147c48f6cbe3be55b79d9f4cf9',
+    'scratch/sat-bs-handset/ue/ue-tcp-client.h': '4022cfc1103e68d62dfbe5e2adf324b8b5d5473743b70de3bda8912cfcb61e9d',
 }
 
 
@@ -291,7 +301,7 @@ def set_token_mode(cfg, config):
     """
     if config.get('tokenMode') == 'rtt':
         if cfg['application'].get('transport', 'tcp') == 'tcp':
-            cfg['output'].update(tokenMode='rtt', tokenRttColumn='minrtt',
+            cfg['output'].update(tokenMode='rtt', tokenRttColumn='base_rtt',
                                  tokenRttLock=False, tokenMissingRttS=0.1)
         else:
             cfg['output'].update(tokenMode='rtt', tokenRttColumn='pdcp_2xdelay',

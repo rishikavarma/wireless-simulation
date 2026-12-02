@@ -31,11 +31,11 @@ except ImportError:  # pragma: no cover
 
 
 FOCUS = [
-    "base_rtt",
+    "base_rtt_bucket",
     "srtt_bucket",
     "thr_bucket",
     "rttvar_bucket",
-    "lost_bucket",
+    "lost_s_avg_bucket",
     "pre_act_bucket",
     "sinr_dl_db_bucket",
     "sinr_ul_db_bucket",

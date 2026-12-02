@@ -425,7 +425,6 @@ InstallNrNtnBentPipe(Ptr<Node> ue,
               << " maxRttS=" << maxRttS << " ntnKOffsetSlots=" << ntnKOffset << '\n';
 
     out.phyMetrics = Create<NrPhyMetricsCollector>();
-    out.phyMetrics->SetVisibility(out.visibility);
     out.phyMetrics->Connect(out.ueNrNetDev.Get(0), out.gnbNetDev.Get(0));
 
     // Apply AQM on the ground PGW↔BS P2P hop (100 Gb/s; usually not the bottleneck). Leave NR devices

@@ -3,15 +3,15 @@
 
 Pipeline:
   1. Fold 5 ms Sage TCP rows into RTT tokens (fold_tokens.py).
-  2. Carry measured minrtt as the continuous UNUM base_rtt input.
-  3. Fit Quantile-N edges on every other metric column (including SINR).
+  2. Use base_rtt to size RTT tokens, or retain and bucketize it in fixed tokens.
+  3. Fit Quantile-N edges on the token feature columns (including SINR).
   4. Emit continuous feature CSV + multi-head bucketized CSV + boundaries.
 
-Meta columns (token timing), base_rtt, and is_udp stay direct values. Other feature
+Meta columns (token timing) and is_udp stay direct values. Other feature
 columns get a ``*_bucket`` index via np.searchsorted(..., side='right'),
 matching UNUM's offline ``bucket_tokenize.py`` (training path).
-TCP loss features reserve class zero for zero loss; their remaining classes
-use quantiles of positive observations only.
+Nonnegative quantity features reserve class zero for exact zero; their remaining
+classes use quantiles of positive observations only.
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ META_KEYS = ("token", "t_start_s", "t_end_s", "window_s", "n_samples")
 
 
 def is_bucket_feature(name: str) -> bool:
-    """Keep minimum RTT and the binary transport indicator as direct values."""
-    return name not in ("base_rtt", "is_udp")
+    """Keep only the binary transport indicator as a direct value."""
+    return name != "is_udp"
 
 
 def quantile_boundaries(arr: np.ndarray, num_buckets: int) -> list[float]:
@@ -71,29 +71,46 @@ def bucketize_value(value: float | None, edges: list[float]) -> int | None:
     return int(np.searchsorted(edges, float(value), side="right"))
 
 
-def has_zero_loss_class(name: str) -> bool:
-    """Identify nonnegative TCP loss features that reserve bucket zero for exact zero loss."""
-    return name in ("lost", "loss_db") or name.startswith("lost_")
+def has_zero_class(name: str) -> bool:
+    """Separate absence from positive magnitude for nonnegative quantities.
+
+    Do not apply this to signed SINR, RTT changes, categorical states, IDs, or
+    elapsed ages: zero has different semantics for those features.
+    """
+    return (
+        name in {"lost", "loss_db", "thr", "acked_rate", "dr", "dr_max",
+                 "dr_ratio", "dr_max_ratio", "cwnd_unacked_rate",
+                 "inflight", "bdp_cwnd", "tcp_pending_bytes", "tcp_no_progress_s",
+                 "rtt_update_count", "sent_bytes", "acked_bytes", "lost_bytes",
+                 "bsr_ul_estimated_bytes_last", "bsr_ul_estimated_bytes_max"}
+        or name.startswith(("lost_", "thr_", "inflight_"))
+        or name.endswith(("_count", "_sum"))
+        or name.endswith("_ndi_toggle_count_mean")
+        or name.startswith(("kpi_DRB.UEThp", "kpi_DRB.PdcpSduVolume",
+                            "kpi_RRU.PrbTot"))
+        or name in {"kpi_dl_prb_symbols", "kpi_ul_prb_symbols", "kpi_dl_delay_samples"}
+        or name.endswith("_tbler_mean")
+    )
 
 
 def feature_quantile_boundaries(
     name: str, values: np.ndarray, num_buckets: int
 ) -> list[float]:
-    """Fit ordinary quantiles, or reserve zero plus at most N-1 positive-loss buckets.
+    """Fit ordinary quantiles, or reserve zero plus at most N-1 positive buckets.
 
-    Loss quantiles use positive observations only. The smallest positive float
+    Positive quantiles use positive observations only. The smallest positive float
     separates zero from every representable positive value with the existing
     right-sided lookup, so saved edge-only JSON/pickle loaders remain compatible.
     Reserve the separation even for an all-zero training feature, allowing unseen
-    positive test loss to remain distinct. Missing values are excluded from fitting.
+    positive test values to remain distinct. Missing values are excluded from fitting.
     """
-    if not has_zero_loss_class(name):
+    if not has_zero_class(name):
         return quantile_boundaries(values, num_buckets)
     if num_buckets < 2:
-        raise ValueError("loss bucketization requires at least two buckets")
+        raise ValueError("zero-class bucketization requires at least two buckets")
     observed = values[np.isfinite(values)]
     if np.any(observed < 0):
-        raise ValueError(f"{name}: loss observations must be nonnegative")
+        raise ValueError(f"{name}: zero-class observations must be nonnegative")
     positive = observed[observed > 0]
     edges = quantile_boundaries(positive, num_buckets - 1)
     if positive.size:
@@ -101,25 +118,6 @@ def feature_quantile_boundaries(
         lo, hi = positive.min(), positive.max()
         edges = [edge for edge in edges if lo < edge < hi]
     return [float(np.nextafter(0.0, 1.0)), *edges]
-
-
-def sinr_series(path: Path | None) -> np.ndarray:
-    """Read the dedicated PHY CSV, collect observed SINR values into a NumPy array, and return an
-    empty array for a missing trace.
-    """
-    if path is None or not path.exists():
-        return np.asarray([], dtype=float)
-    _, rows = read_csv(path)
-    vals = []
-    for row in rows:
-        raw = row.get("sinr_db")
-        if raw is None or raw == "":
-            continue
-        try:
-            vals.append(float(raw))
-        except (TypeError, ValueError):
-            continue
-    return np.asarray(vals, dtype=float)
 
 
 def feature_keys_from_tokens(tokens: list[dict]) -> list[str]:
@@ -130,7 +128,7 @@ def feature_keys_from_tokens(tokens: list[dict]) -> list[str]:
         return []
     keys = []
     for key in tokens[0]:
-        if key in META_KEYS:
+        if key in META_KEYS or key in ("minrtt", "min_rtt", "last_rtt_sample"):
             continue
         keys.append(key)
     # Prefer a stable, documented order: derived base_rtt first, then Sage, SINR last.
@@ -147,33 +145,16 @@ def feature_keys_from_tokens(tokens: list[dict]) -> list[str]:
     return preferred
 
 
-def enrich_token(token: dict) -> dict:
-    """Copy token and expose its measured minimum RTT as UNUM base_rtt.
-
-    Keep the observed minimum RTT used to size the token when available. Older
-    TCP traces have no explicit minimum and require the ratio-based fallback.
-    """
-    row = dict(token)
-    if row.get("base_rtt") is not None:
-        return row
-    if "minrtt" in row:
-        row["base_rtt"] = row["minrtt"]
-        return row
-    srtt = row.get("srtt")
-    rtt_rate = row.get("rtt_rate")
-    if srtt is not None and rtt_rate is not None:
-        row["base_rtt"] = float(rtt_rate) * float(srtt)
-    else:
-        row["base_rtt"] = None
-    return row
-
-
 def build_tokens(tcp_path: Path, sinr_dl: Path | None, sinr_ul: Path | None, cfg: dict):
-    """Read TCP and optional PHY traces, fold the TCP rows into time windows, and return both
-    original and base-RTT-enriched tokens.
-    """
+    """Read TCP and optional PHY traces, then fold rows into mode-specific tokens."""
     fields, tcp_rows = read_csv(tcp_path)
-    sage_keys = [k for k in fields if k != "time_s"]
+    mode = cfg_get(cfg, 'output.tokenMode', 'rtt')
+    sage_keys = [k for k in fields
+                 if k not in ("time_s", "minrtt", "min_rtt", "last_rtt_sample",
+                              "sinr_dl_db", "sinr_ul_db")
+                 and (mode == "fixed" or k != "base_rtt")]
+    if mode == "fixed" and "base_rtt" not in sage_keys:
+        sage_keys.insert(0, "base_rtt")
     for row in tcp_rows:
         # A socket without any RTT observation has no zero-millisecond RTT.
         srtt = row.get('srtt')
@@ -181,8 +162,7 @@ def build_tokens(tcp_path: Path, sinr_dl: Path | None, sinr_ul: Path | None, cfg
             for key in sage_keys:
                 if key == 'srtt' or key.startswith('rtt'):
                     row[key] = None
-    mode = cfg_get(cfg, 'output.tokenMode', 'rtt')
-    rtt_column = cfg_get(cfg, 'output.tokenRttColumn', 'minrtt')
+    rtt_column = cfg_get(cfg, 'output.tokenRttColumn', 'base_rtt')
     prefix = tcp_path.name.removesuffix('-tcp.csv')
     kpi_path = tcp_path.parent / f'{prefix}-kpis.csv'
     if mode == 'rtt' and rtt_column == PDCP_2XDELAY_COLUMN:
@@ -206,39 +186,27 @@ def build_tokens(tcp_path: Path, sinr_dl: Path | None, sinr_ul: Path | None, cfg
         raise FileNotFoundError(f'physical telemetry is enabled but {kpi_path} is missing')
     if kpi_path.exists():
         attach_radio_tokens(tokens, tcp_path.parent, prefix)
-    enriched = [enrich_token(token) for token in tokens]
-    return tokens, enriched
+    return tokens, [dict(token) for token in tokens]
 
 
 def fit_boundaries(
     rows: list[dict],
     feature_keys: list[str],
     num_buckets: int,
-    *,
-    sinr_dl: Path | None = None,
-    sinr_ul: Path | None = None,
 ) -> dict[str, list[float]]:
-    """Fit one Quantile-N head per bucket feature, with a dedicated zero loss class.
+    """Fit one Quantile-N head per bucket feature, with a dedicated zero class where appropriate.
 
-    ``sinr_dl_db`` and ``sinr_ul_db`` are always separate heads. Their edges
-    are fit from the dedicated PHY CSVs when present (more samples than the
-    hold-last values on RTT tokens); otherwise from the token columns.
+    SINR edges are fit from the same token-level mean-and-carry values that the
+    model receives, separately for downlink and uplink.
     """
     boundaries: dict[str, list[float]] = {}
-    sinr_override = {
-        "sinr_dl_db": sinr_series(sinr_dl),
-        "sinr_ul_db": sinr_series(sinr_ul),
-    }
     for name in feature_keys:
         if not is_bucket_feature(name):
             continue
-        if name in sinr_override and sinr_override[name].size:
-            values = sinr_override[name]
-        else:
-            values = np.asarray(
-                [row[name] for row in rows if row.get(name) is not None], dtype=float
-            )
-            values = values[~np.isnan(values)]
+        values = np.asarray(
+            [row[name] for row in rows if row.get(name) is not None], dtype=float
+        )
+        values = values[~np.isnan(values)]
         if name == "ca_state":
             # Already a small integer enum; keep identity buckets.
             uniques = sorted({float(v) for v in values})
@@ -298,7 +266,7 @@ def write_boundaries(
                 "edges": boundaries.get(name, []),
                 "n_edges": len(boundaries.get(name, [])),
                 "n_buckets": len(boundaries.get(name, [])) + 1,
-                "zero_class": has_zero_loss_class(name)
+                "zero_class": has_zero_class(name)
                 and boundaries.get(name, [])[:1] == [float(np.nextafter(0.0, 1.0))],
             }
             for i, name in enumerate(feature_keys) if is_bucket_feature(name)
@@ -421,15 +389,19 @@ def main() -> int:
             fit_rows,
             feature_keys,
             args.num_buckets,
-            sinr_dl=sinr_dl if sinr_dl.exists() else None,
-            sinr_ul=sinr_ul if sinr_ul.exists() else None,
         )
 
     bucketed = apply_boundaries(rows, feature_keys, boundaries)
 
     # Refresh full Sage RTT token CSV.
     fields, _ = read_csv(tcp_path)
-    sage_keys = [k for k in fields if k != "time_s"]
+    mode = cfg_get(cfg, 'output.tokenMode', 'rtt')
+    sage_keys = [k for k in fields
+                 if k not in ("time_s", "minrtt", "min_rtt", "last_rtt_sample",
+                              "sinr_dl_db", "sinr_ul_db")
+                 and (mode == "fixed" or k != "base_rtt")]
+    if mode == "fixed" and "base_rtt" not in sage_keys:
+        sage_keys.insert(0, "base_rtt")
     tokens_path = out_dir / f"{prefix}-tokens.csv"
     extra_keys = [key for key in tokens[0] if key not in META_KEYS and
                   key not in sage_keys and key not in ('base_rtt', 'sinr_dl_db', 'sinr_ul_db')]
@@ -441,7 +413,7 @@ def main() -> int:
         continuous_path,
         rows,
         continuous_fields,
-        "# MinRTT tokens: TCP/SINR and primary-UE radio events in each interval; "
+        "# Tokens: TCP/SINR and primary-UE radio events in each interval; "
         "KPI/path values are the latest completed observations at token end.\n",
     )
 
@@ -459,12 +431,14 @@ def main() -> int:
         bucketed,
         bucket_fields,
         f"# Multi-head quantile-{args.num_buckets} bucketization of collected "
-        "features; base_rtt and is_udp remain direct values.\n",
+        "features; only is_udp remains a direct value.\n",
     )
 
-    # Compact UNUM-6 view kept for convenience / paper alignment.
+    # Compact view uses Sage's short-window loss average in place of the
+    # standalone per-token cumulative-loss delta.
     unum6_present = [
-        n for n in ("base_rtt", "srtt", "thr", "rttvar", "lost", "pre_act") if n in feature_keys
+        n for n in ("base_rtt", "srtt", "thr", "rttvar", "lost_s_avg", "pre_act")
+        if n in feature_keys
     ]
     unum6_path = out_dir / f"{prefix}-unum6.csv"
     unum6_fields = [*META_KEYS]
@@ -476,7 +450,8 @@ def main() -> int:
         unum6_path,
         bucketed,
         unum6_fields,
-        "# UNUM-6 subset: continuous base_rtt plus buckets for the other features. "
+        "# Compact subset: base_rtt is present only for fixed tokens; "
+        "lost_s_avg is Sage's short-window cumulative-loss average. "
         "Full set is in *-features.csv / *-bucketized.csv.\n",
     )
 

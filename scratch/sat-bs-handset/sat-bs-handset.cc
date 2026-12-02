@@ -27,76 +27,16 @@
 #include "ns3/core-module.h"
 #include "ns3/network-module.h"
 #include "ns3/nr-gnb-phy.h"
-#include "ns3/nr-ue-phy.h"
 #include "ns3/nr-spectrum-phy.h"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <limits>
 #include <string>
 
 using namespace ns3;
 
 NS_LOG_COMPONENT_DEFINE("SatBsHandset");
-
-namespace
-{
-/** Write both live hop elevations, visibility, and blocked-burst counters; log visibility
- * transitions and reschedule at the configured interval.
- */
-void
-RecordGeometry(Ptr<BentPipePropagationLossModel> visibility,
-               Ptr<BentPipeVisibilityFilter> dl,
-               Ptr<BentPipeVisibilityFilter> ul,
-               std::ostream* output,
-               Time interval,
-               bool previousVisible)
-{
-    const bool visible = visibility->IsVisible();
-    *output << Simulator::Now().GetSeconds() << ','
-            << visibility->GetFeederElevationDeg() << ','
-            << visibility->GetServiceElevationDeg() << ',' << visible << ','
-            << dl->GetBlockedTransmissions() << ',' << ul->GetBlockedTransmissions() << '\n';
-    if (visible != previousVisible)
-    {
-        std::cout << "link visibility timeS=" << Simulator::Now().GetSeconds()
-                  << " visible=" << visible << '\n';
-    }
-    Simulator::Schedule(interval, &RecordGeometry, visibility, dl, ul, output,
-                        interval, visible);
-}
-/** Record actual UE/relay geometry and shared-path counts once per second. */
-void RecordPaths(const NrFeederResult* nr, Ptr<SelectedRelayMobility> selected,
-                 NodeContainer satellites, Ptr<Node> primary, uint32_t backgroundRelay,
-                 std::ostream* output)
-{
-    uint32_t primaryRelay=0;
-    for(uint32_t i=0;i<satellites.GetN();++i)
-        if(satellites.Get(i)->GetObject<MobilityModel>()==selected->GetSelected()) primaryRelay=i;
-    for(uint32_t i=0;i<=nr->backgroundNodes.GetN();++i) {
-        auto node=i?nr->backgroundNodes.Get(i-1):primary;
-        auto mobility=node->GetObject<MobilityModel>();
-        const auto relay=i?backgroundRelay:primaryRelay;
-        auto delay=i?nr->backgroundTiming[i-1]:nr->timingModel;
-        auto visibility=i?nr->backgroundVisibility[i-1]:nr->visibility;
-        const uint32_t shared=(relay==backgroundRelay?nr->backgroundNodes.GetN():0)+(relay==primaryRelay);
-        const auto position=mobility->GetPosition();
-        const auto ulPhy=NrHelper::GetUePhy(nr->ueNrNetDev.Get(i),1);
-        const Time expectedSlot=ulPhy->GetSlotPeriod()*ulPhy->GetCurrentSfnSf().Normalize();
-        const double ulPhaseError=Simulator::Now().IsZero()?std::numeric_limits<double>::quiet_NaN():
-            (ulPhy->GetNtnSlotStart()+delay->GetCurrentDelay()-expectedSlot).GetNanoSeconds();
-        *output<<Simulator::Now().GetSeconds()<<','<<i<<','<<relay<<','<<shared<<','
-               <<nr->backgroundNodes.GetN()+1<<','
-               <<mobility->GetDistanceFrom(primary->GetObject<MobilityModel>())<<','
-               <<mobility->GetVelocity().GetLength()<<','<<visibility->IsVisible()<<','
-               <<visibility->GetServiceElevationDeg()<<','<<delay->GetCurrentDelay().GetSeconds()<<','
-               <<delay->GetTotalTimingAdvance().GetSeconds()<<','<<ulPhaseError<<','<<ulPhy->GetNtnPhaseDirection()<<','<<position.x<<','<<position.y<<','<<position.z<<'\n';
-    }
-    output->flush();
-    Simulator::Schedule(Seconds(1),&RecordPaths,nr,selected,satellites,primary,backgroundRelay,output);
-}
-} // namespace
 
 /** Load one config, install ground/relay mobility and the NR/TCP path, run applications and metric
  * sampling, then write outcomes and return the application success status.
@@ -163,16 +103,6 @@ main(int argc, char* argv[])
               << " handoverEnabled=" << sim.handoverEnabled
               << " spacingDeg=" << sim.satelliteSpacingDeg << '\n';
 
-    std::ofstream paths(traces.directory+"/ue-paths.csv");
-    paths<<"time_s,ue_index,relay_index,ues_sharing_feeder,ues_sharing_scheduler,distance_to_primary_m,speed_mps,visible,service_elevation_deg,propagation_delay_s,timing_advance_s,ul_slot_arrival_error_ns,ul_phase_direction,x_m,y_m,z_m\n";
-    RecordPaths(&nr,selected,satellites,ue,sim.backgroundRelay,&paths);
-    std::ofstream geometry(traces.geometryCsv);
-    NS_ABORT_MSG_IF(!geometry, "cannot open geometry trace " << traces.geometryCsv);
-    geometry << "time_s,feeder_elevation_deg,service_elevation_deg,visible,"
-                "blocked_dl_transmissions,blocked_ul_transmissions\n";
-    RecordGeometry(nr.visibility, nr.dlVisibilityFilter, nr.ulVisibilityFilter,
-                   &geometry, antennaPeriod, nr.visibility->IsVisible());
-
     Ptr<BsEchoServer> bsApp = CreateObject<BsEchoServer>();
     bsApp->Setup(sim.serverPort, cfg.computeDelayUs, sim.transport == "udp");
     baseStation->AddApplication(bsApp);
@@ -182,7 +112,6 @@ main(int argc, char* argv[])
     Ptr<UeTcpClient> ueApp = CreateObject<UeTcpClient>();
     ueApp->Setup(nr.bsAddr, sim.serverPort, cfg);
     if(sim.directWorkload.empty()) ueApp->SetTcpTrace(traces.tcpCsv);
-    ueApp->SetPhyMetrics(nr.phyMetrics);
     ueApp->SetRecordWindow(recordStart, recordEnd);
     nr.phyMetrics->SetRecordWindow(recordStart, recordEnd);
     nr.phyMetrics->OpenSinrTraces(traces.sinrDlCsv, traces.sinrUlCsv);
@@ -204,18 +133,13 @@ main(int argc, char* argv[])
         flows.back()->Install(dl?baseStation:ue,dl?ue:baseStation,dl?nr.ueAddr:nr.bsAddr,
             sim.serverPort+1,sim.directWorkload,sim.transport,cfg.dataRate,cfg.packetSize,
             trafficStart,trafficStop,traces.directory+"/primary-application.csv");
-        flows.back()->SetMetrics(traces.tcpCsv,nr.phyMetrics,recordStart,recordEnd);
+        flows.back()->SetMetrics(traces.tcpCsv,recordStart,recordEnd);
     }
-    std::ofstream backgroundOut(traces.directory+"/background-paths.csv");
-    backgroundOut<<"ue_index,relay_index,distance_from_primary_initial_m,shared_scheduler,shared_feeder_initial\n";
     for(uint32_t i=0;i<background.GetN();++i) {
         flows.push_back(std::make_unique<DirectTraffic>());
         flows.back()->Install(background.Get(i),baseStation,nr.bsAddr,10000+i,"cbr","udp",
             sim.backgroundRate,256,trafficStart+Seconds(1),trafficStop,
             traces.directory+"/background-"+std::to_string(i)+"-application.csv");
-        backgroundOut<<i+1<<','<<sim.backgroundRelay<<','
-            <<ue->GetObject<MobilityModel>()->GetDistanceFrom(background.Get(i)->GetObject<MobilityModel>())
-            <<",1,"<<(sim.backgroundRelay==0)<<'\n';
     }
 
     std::cout << "config metricsDir=" << traces.directory << '\n';

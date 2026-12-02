@@ -169,7 +169,6 @@ UeMetrics::Start(Ptr<Socket> socket)
     m_progressOrigin = Simulator::Now();
     m_rttvarUs = 0.0;
     m_minRttUs = 0.0;
-    m_lastRttSampleUs = 0.0;
     m_rttUpdatesSincePoll = 0;
     m_haveVar = false;
     m_cwndBytes = 0;
@@ -231,9 +230,7 @@ UeMetrics::OpenTcpTrace(const std::string& path)
     m_rttSamplesTrace << std::setprecision(12) << "time_s,rtt_us\n";
     m_tcpTrace << "# One row per TCP sample. Samples are taken every 5 ms, including intervals "
                   "with no send, acknowledgment, or loss.\n";
-    m_tcpTrace << "# sinr_dl_db and sinr_ul_db are the latest PHY report at or before this "
-                  "tick. Empty until the first report of that direction.\n";
-    m_tcpTrace << "# srtt us/1e5 (1.0 = 100 ms). rttvar and rtt_var us/1e3. "
+    m_tcpTrace << "# srtt and base_rtt us/1e5 (1.0 = 100 ms). rttvar and rtt_var us/1e3. "
                   "thr, loss_db, dr, dr_max are a fraction of 100 Mbps. "
                   "inflight is unacked packets/1000. lost is the cumulative lost packets/100 "
                   "at this tick. "
@@ -247,18 +244,10 @@ UeMetrics::OpenTcpTrace(const std::string& path)
     AppendWindowHeader(m_tcpTrace, "inflight");
     AppendWindowHeader(m_tcpTrace, "lost");
     m_tcpTrace << ",time_delta,rtt_rate,loss_db,acked_rate,dr_ratio,bdp_cwnd,dr,"
-                  "cwnd_unacked_rate,dr_max,dr_max_ratio,pre_act,sinr_dl_db,sinr_ul_db,"
+                  "cwnd_unacked_rate,dr_max,dr_max_ratio,pre_act,"
                   "tcp_pending_bytes,tcp_ack_age_s,tcp_no_progress_s,tcp_rtt_update_age_s,"
-                  "minrtt,last_rtt_sample,rtt_update_count,cwnd_bytes,sent_bytes,acked_bytes,"
+                  "base_rtt,rtt_update_count,cwnd_bytes,sent_bytes,acked_bytes,"
                   "lost_bytes\n";
-}
-
-/** Store the shared PHY collector used to append the latest available SINR to each TCP row.
- */
-void
-UeMetrics::SetPhyMetrics(Ptr<NrPhyMetricsCollector> phy)
-{
-    m_phy = phy;
 }
 
 /** Set the inclusive CSV recording interval without stopping TCP state updates outside that
@@ -281,9 +270,7 @@ UeMetrics::Recording(Time now) const
     return !m_limitRecord || (now >= m_recordStart && now <= m_recordEnd);
 }
 
-/** Write the current scaled TCP snapshot and window summaries, then append held SINR or empty cells
- * for unobserved/outage directions.
- */
+/** Write the current scaled TCP snapshot and window summaries. */
 void
 UeMetrics::WriteTcpRow(Time now, uint32_t sent, uint32_t delivered, uint64_t lostBytes)
 {
@@ -303,17 +290,6 @@ UeMetrics::WriteTcpRow(Time now, uint32_t sent, uint32_t delivered, uint64_t los
     m_tcpTrace << ',' << f.timeDelta << ',' << f.rttRateNow << ',' << f.lossDb << ','
                << f.ackedRate << ',' << f.drRatio << ',' << f.bdpCwnd << ',' << f.dr << ','
                << f.cwndUnackedRate << ',' << f.drMax << ',' << f.drMaxRatio << ',' << f.preAct;
-    const HeldSinr held = m_phy ? m_phy->LatestSinr() : HeldSinr{};
-    m_tcpTrace << ',';
-    if (held.haveDl)
-    {
-        m_tcpTrace << held.dlDb;
-    }
-    m_tcpTrace << ',';
-    if (held.haveUl)
-    {
-        m_tcpTrace << held.ulDb;
-    }
     m_tcpTrace << ',' << m_pendingBytes << ',';
     if (m_haveAckProgress) m_tcpTrace << (now-m_lastAckProgress).GetSeconds();
     else m_tcpTrace << "nan";
@@ -322,9 +298,6 @@ UeMetrics::WriteTcpRow(Time now, uint32_t sent, uint32_t delivered, uint64_t los
     else m_tcpTrace << "nan";
     m_tcpTrace << ',';
     if (m_minRttUs > 0.0) m_tcpTrace << m_minRttUs / kRttUnitUs;
-    else m_tcpTrace << "nan";
-    m_tcpTrace << ',';
-    if (m_rttUpdatesSincePoll > 0) m_tcpTrace << m_lastRttSampleUs / kRttUnitUs;
     else m_tcpTrace << "nan";
     m_tcpTrace << ',' << m_rttUpdatesSincePoll << ',' << m_cwndBytes << ',' << sent << ','
                << delivered << ',' << lostBytes;
@@ -390,7 +363,6 @@ UeMetrics::OnLastRtt(Time /*oldRtt*/, Time newRtt)
     {
         m_minRttUs = sampleUs;
     }
-    m_lastRttSampleUs = sampleUs;
     ++m_rttUpdatesSincePoll;
     if (m_rttSamplesTrace.is_open() && Recording(Simulator::Now()))
     {
@@ -450,11 +422,6 @@ UeMetrics::Poll()
         {
             m_tcpTrace << Simulator::Now().GetSeconds();
             for (int i = 0; i < 70; ++i) m_tcpTrace << ",nan";
-            const HeldSinr held = m_phy ? m_phy->LatestSinr() : HeldSinr{};
-            m_tcpTrace << ',';
-            if (held.haveDl) m_tcpTrace << held.dlDb; else m_tcpTrace << "nan";
-            m_tcpTrace << ',';
-            if (held.haveUl) m_tcpTrace << held.ulDb; else m_tcpTrace << "nan";
             m_tcpTrace << ",nan,nan,nan,nan,nan,nan,nan,nan,nan,nan,nan\n";
         }
     }

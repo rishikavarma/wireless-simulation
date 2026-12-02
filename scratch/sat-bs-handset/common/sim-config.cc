@@ -445,7 +445,6 @@ PrepareMetricOutput(const std::string& prefix)
     paths.sinrUlCsv = (dir / (prefix + "-sinr-ul.csv")).string();
     paths.summaryTxt = (dir / (prefix + "-summary.txt")).string();
     paths.appTxt = (dir / (prefix + "-app.txt")).string();
-    paths.geometryCsv = (dir / (prefix + "-geometry.csv")).string();
     return paths;
 }
 

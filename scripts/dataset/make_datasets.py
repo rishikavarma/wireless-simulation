@@ -8,8 +8,8 @@ Mirrors the UNUM embedding preprocess flow, with **run-level** holdout:
      *within each run* (never across run boundaries).
   3. Split **whole runs** 80/20 train / test (seeded). Optional knob-space
      holdout (e.g. high ``dataRateMbps`` / ``computeDelayUs``) goes to test.
-  4. Fit Quantile-N edges on the **train** set only (``base_rtt`` stays float).
-     TCP loss uses a zero class followed by positive-only quantiles.
+  4. Fit Quantile-N edges on the **train** set only, including fixed-token ``base_rtt``.
+     Nonnegative quantities use a zero class followed by positive-only quantiles.
   5. Multi-head tokenize both splits with those edges
      (``searchsorted(..., side='right')``).
   6. Write ``train`` / ``test`` ``.npz`` + ``.pkl`` and shared boundaries.
@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bucketize_metrics import (  # noqa: E402
     bucketize_value,
     feature_quantile_boundaries,
-    has_zero_loss_class,
+    has_zero_class,
 )
 from tokenize_sequences import (  # noqa: E402
     build_matrix,
@@ -97,13 +97,13 @@ def load_run_windows(
 def fit_boundaries_on_train(
     train_cont: np.ndarray, feature_names: list[str], num_buckets: int
 ) -> dict[str, list[float]]:
-    """Flatten each training feature across windows/tokens and fit quantile edges; keep base_rtt
-    continuous, place congestion-state edges between observed states, and reserve
-    a zero class before positive-only quantiles for TCP loss features.
+    """Flatten each training feature across windows/tokens and fit quantile edges; place
+    congestion-state edges between observed states, and reserve
+    a zero class before positive-only quantiles for nonnegative quantities.
     """
     boundaries: dict[str, list[float]] = {}
     for j, name in enumerate(feature_names):
-        if name in ("base_rtt", "is_udp"):
+        if name == "is_udp":
             boundaries[name] = []
             continue
         vals = train_cont[:, :, j].reshape(-1)
@@ -121,14 +121,14 @@ def fit_boundaries_on_train(
 def tokenize_multi(
     continuous: np.ndarray, feature_names: list[str], boundaries: dict[str, list[float]]
 ) -> tuple[np.ndarray, list[str]]:
-    """Keep base_rtt continuous and map all other feature planes to right-sided bucket IDs using
+    """Map feature planes to right-sided bucket IDs using
     shared training edges, preserving missing observations as NaN.
     """
     out_names: list[str] = []
     cols = []
     for j, name in enumerate(feature_names):
         plane = continuous[:, :, j]
-        if name in ("base_rtt", "is_udp"):
+        if name == "is_udp":
             out_names.append(name)
             cols.append(plane.astype(np.float64))
             continue
@@ -449,7 +449,7 @@ def main() -> int:
             f"UNUM-style: window {seq_len} within run, split runs "
             f"{args.train_frac:.0%}/{1 - args.train_frac:.0%}, "
             f"fit Quantile-{args.num_buckets} on train, "
-            f"multi-head tokenize (base_rtt float + buckets). "
+            f"multi-head tokenize (feature buckets + is_udp direct). "
             f"history=[:, :{context}], future=[:, {context}:]."
         ),
     }
@@ -486,7 +486,7 @@ def main() -> int:
                 "edges": boundaries.get(name, []),
                 "n_edges": len(boundaries.get(name, [])),
                 "n_buckets": len(boundaries.get(name, [])) + 1,
-                "zero_class": has_zero_loss_class(name),
+                "zero_class": has_zero_class(name),
             }
             for i, name in enumerate(feature_names)
         },
@@ -522,7 +522,7 @@ def main() -> int:
     )
     for name in feature_names:
         edges = boundaries.get(name, [])
-        if name in ("base_rtt", "is_udp"):
+        if name == "is_udp":
             print(f"  {name}: continuous (not bucketized)")
         else:
             print(f"  {name}: n_edges={len(edges)} n_buckets={len(edges) + 1}")

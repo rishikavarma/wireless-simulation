@@ -70,18 +70,26 @@ def original_schema() -> Path:
     raise FileNotFoundError('no MinRTT schema/boundaries dataset found for fixed-10 ms assemble')
 
 
-def build(collected, plan, output: Path | None = None) -> None:
+def build(collected, plan, boundaries: Path, output: Path | None = None) -> None:
     output = output or STUDY / 'dataset-10ms'
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f'output is not empty: {output}')
     output.mkdir(parents=True, exist_ok=True)
     original_root = original_schema()
     original = json.loads((original_root / 'dataset-index.json').read_text())
-    names = original['feature_names']
-    source_names = original['source_feature_names']
+    edges = json.loads(boundaries.read_text())
     seed = original['splitSeed']
     runs = [(row, directory / row['path'])
             for summary, directory in collected for row in summary['runs']]
+    if not runs:
+        raise ValueError('no fixed-token runs were collected')
+    with np.load(runs[0][1], allow_pickle=False) as first:
+        names = [str(name) for name in first['feature_names']]
+        source_names = [str(name) for name in first['source_feature_names']]
+    if 'base_rtt_bucket' not in names or 'minrtt_bucket' in names:
+        raise ValueError('fixed-token runs must bucketize base_rtt and exclude minrtt')
+    if not set(source_names) - {'is_udp'} <= set(edges):
+        raise ValueError('fixed-token boundaries must include fitted base_rtt edges')
     total_windows = sum(row['windows'] for row, _ in runs)
     labels = split_labels(total_windows, original['testFraction'],
                           original['validationFraction'], seed)
@@ -111,7 +119,9 @@ def build(collected, plan, output: Path | None = None) -> None:
             with np.load(path, allow_pickle=False) as saved:
                 tokens = saved['tokens']
                 actual_names = [str(name) for name in saved['feature_names']]
-                if actual_names != names or str(saved['run_id']) != run_id:
+                actual_source_names = [str(name) for name in saved['source_feature_names']]
+                if (actual_names != names or actual_source_names != source_names or
+                        str(saved['run_id']) != run_id):
                     raise ValueError(f'{run_id} token schema or identity mismatch')
             starts = window_starts(len(tokens), 10, 10, seed, run_id)
             if len(starts) != row['windows']:
@@ -162,7 +172,7 @@ def build(collected, plan, output: Path | None = None) -> None:
     for split in SPLITS:
         if sorted(index['splits'][split]['runs']) != actual:
             raise ValueError(f'{split} does not use the shared run set')
-    shutil.copyfile(original_root / 'dataset-boundaries.json', output / 'dataset-boundaries.json')
+    shutil.copyfile(boundaries, output / 'dataset-boundaries.json')
     atomic_json(output / 'dataset-index.json', index)
     atomic_json(output / 'post-complete.json', dict(runs=len(runs), context=10,
         prediction=10, tokenMode='fixed', intervalS=.01, requireSameRuns=True,
@@ -181,11 +191,15 @@ def main():
                         help='build from already collected part outputs without contacting workers')
     parser.add_argument('--output', type=Path,
                         help='write to a fresh dataset directory instead of dataset-10ms')
+    parser.add_argument('--boundaries', type=Path,
+                        help='fixed-token training boundaries, including base_rtt')
     args = parser.parse_args()
     plan = json.loads((STUDY / 'plan.json').read_text())
     collected = reuse_collected(plan) if args.reuse_collected else collect(plan)
     if not args.collect_only:
-        build(collected, plan, args.output)
+        if args.boundaries is None:
+            parser.error('--boundaries is required when assembling fixed tokens')
+        build(collected, plan, args.boundaries, args.output)
 
 
 if __name__ == '__main__':

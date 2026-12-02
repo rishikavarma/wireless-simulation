@@ -15,10 +15,7 @@ RADIO_FEATURES=['pdcp_volume_dl_kB','pdcp_volume_ul_kB','rlc_sdu_delay_dl_us','p
                 'pdcp_throughput_dl_Mbps','pdcp_throughput_ul_Mbps','sinr_dl_dB','sinr_ul_dB',
                 'mcs_dl','mcs_ul','tb_decode_fail_dl_fraction','tb_decode_fail_ul_fraction',
                 'harq_nack_dl_count','harq_nack_ul_count','bsr_max_reported_level',
-                'propagation_delay_s','timing_advance_s','ul_slot_phase_error_ns',
-                'ue_speed_mps','relay_index','ues_sharing_feeder','ues_sharing_scheduler',
-                'rlc_tx_drop_dl_pdus','rlc_tx_drop_ul_pdus','rlc_tx_drop_dl_bytes','rlc_tx_drop_ul_bytes',
-                'path_visible']
+                'rlc_tx_drop_dl_pdus','rlc_tx_drop_ul_pdus','rlc_tx_drop_dl_bytes','rlc_tx_drop_ul_bytes']
 
 def records(path):
  with path.open() as f:return list(csv.DictReader(line for line in f if line.strip() and not line.startswith('#')))
@@ -31,10 +28,6 @@ def clean(value):
  if isinstance(value,dict):return {k:clean(v) for k,v in value.items()}
  if isinstance(value,list):return [clean(v) for v in value]
  return value
-
-def slot_phase_error(value):
- """Resolve the SFN/start-time transition ambiguity modulo the 1 ms mu=0 slot."""
- return (float(value)+500000)%1000000-500000
 
 def rnti_ids(rows):
  """Resolve stable UE identity across RRC reconnects; support historical logs."""
@@ -83,7 +76,6 @@ def summarize(rec):
  assert len(primary)==bins,(p,'incomplete KPI interval coverage',len(primary))
  primary_ids=rnti_ids(primary)
  tb=records(d/(p+'-transport-blocks.csv'));ev=records(d/(p+'-radio-events.csv'))
- paths=records(d/'ue-paths.csv');assert len(paths)>=time_cfg['simTime']*(1+cfg.get('background',{}).get('count',0)),p
  # Reconcile cumulative SDU bytes and actual scheduled PRB counts for every UE.
  for ue in {r['ue_index'] for r in k}:
   ue_rows=[r for r in k if r['ue_index']==ue]
@@ -131,17 +123,10 @@ def summarize(rec):
   assert all(math.isnan(float(v)) for row in rows for key,v in row.items() if key not in ('time_s','sinr_dl_db','sinr_ul_db')),(p,'UDP has fabricated TCP observations')
  srtt=np.array([float(r['srtt'])*100 for r in rows]);times=np.array([float(r['time_s']) for r in rows]);srtt[srtt<=0]=np.nan
  result['srtt_ms']=finite_mean(srtt);result['srtt_p90_ms']=percentile(srtt,90)
- primary_paths=[r for r in paths if r['ue_index']=='0' and record_start<=float(r['time_s'])<=record_end]
- result['path_visible_fraction']=finite_mean([float(r['visible']) for r in primary_paths])
  for direction in ('dl','ul'):
   for unit in ('pdus','bytes'):
    column=f'rlc_tx_drop_{direction}_{unit}'
    result[column]=sum(int(r[column]) for r in primary) if column in primary[0] else math.nan
- result['propagation_rtt_ms']=finite_mean([2000*float(r['propagation_delay_s']) for r in primary_paths])
- result['primary_movement_m']=float(np.linalg.norm(np.array([float(primary_paths[-1][x]) for x in ('x_m','y_m','z_m')])-np.array([float(primary_paths[0][x]) for x in ('x_m','y_m','z_m')])))
- result['max_ul_slot_arrival_error_ns']=max(abs(slot_phase_error(r['ul_slot_arrival_error_ns'])) for r in paths if float(r['time_s'])>1)
- assert result['max_ul_slot_arrival_error_ns']<200,(p,'NTN slot clock drift')
- result['min_elevation_deg']=min(float(r['service_elevation_deg']) for r in paths)
  bg_delivered=[]
  for i in range(result['background_count']):
   a=records(d/f'background-{i}-application.csv');bg_delivered.append(int(a[-1]['rx_bytes']))
@@ -173,47 +158,31 @@ def summarize(rec):
    if 'bsr_levels=' in r['details'] and start<=float(r['time_s'])<start+1:
     levels.extend(int(x) for x in r['details'].split('bsr_levels=')[-1].split(':') if x)
   if levels:radio[b,15]=max(levels)
-  path=next(r for r in primary_paths if float(r['time_s'])==start)
-  radio[b,16:23]=[slot_phase_error(path[x]) if x=='ul_slot_arrival_error_ns' else float(path[x]) for x in ('propagation_delay_s','timing_advance_s','ul_slot_arrival_error_ns',
-               'speed_mps','relay_index','ues_sharing_feeder','ues_sharing_scheduler')]
-  radio[b,23:27]=[float(primary[b].get(x,math.nan)) for x in RADIO_FEATURES[23:27]]
-  radio[b,27]=float(path['visible'])
+  radio[b,16:20]=[float(primary[b].get(x,math.nan)) for x in RADIO_FEATURES[16:20]]
  with (d/'radio-kpi-features.csv').open('w') as f:
   w=csv.writer(f);w.writerow(['start_s','end_s']+RADIO_FEATURES)
   for i,values_ in enumerate(radio):w.writerow([record_start+i,record_start+i+1]+list(values_))
  log=(Path(rec['config']).parent.parent/'logs'/(p+'.log')).read_text()
  switches=re.findall(r'handover complete timeS=([0-9.]+)',log);result['switches']=len(switches)
  result['switch_count_matches_control']=len(switches)==int(cfg['handover']['enabled'])
- event=float(switches[0]) if switches else math.nan
- for label,start,end in [('pre',-10,-2),('post',2,10)]:
-  result['propagation_rtt_'+label+'_switch_ms']=finite_mean([2000*float(r['propagation_delay_s']) for r in primary_paths if event+start<=float(r['time_s'])<event+end])
  series=(times,srtt,float(switches[0]) if switches else None) if rec['case'] in ('baseline','relay-switch') else None
  return result,series,radio
 
-def plot_switching(cases,series,bars,save):
+def plot_switching(cases,series,save):
  """Use a matched disabled control only when the dataset actually contains one."""
  controlled='relay-switch' in cases and all(r['switches']==0 for r in cases['baseline'])
  event_case='relay-switch' if controlled else 'baseline'
  groups=[('relay-switch','#d47c36','Switch'),('baseline','#297f9f','No switch')] if controlled else [('baseline','#d47c36','Switching enabled')]
- fig,ax=plt.subplots(1,2,figsize=(10,4));centres=np.arange(-10,16)+.5
+ fig,ax=plt.subplots(figsize=(8,4));centres=np.arange(-10,16)+.5
  for name,color,label in groups:
   aligned=[]
   for rec in cases[name]:
    rep=rec['replicate'];t,y,_=series[(name,rep)];event=series[(event_case,rep)][2]
    before=finite_mean(y[(t>=event-10)&(t<event-2)])
    aligned.append([finite_mean(y[(t>=event+b)&(t<event+b+1)])-before for b in range(-10,16)])
-  aligned=np.array(aligned);ax[0].plot(centres,np.nanmedian(aligned,axis=0),label=label,color=color);ax[0].fill_between(centres,np.nanmin(aligned,axis=0),np.nanmax(aligned,axis=0),alpha=.15,color=color)
- ax[0].axvline(0,color='gray',ls='--');ax[0].set_xlabel('Seconds from switch / matched control time' if controlled else 'Seconds from switch');ax[0].set_ylabel('TCP SRTT change from pre-event mean (ms)');ax[0].legend()
- if controlled:
-  bars(ax[1],['baseline','relay-switch'],'propagation_rtt_ms',['No switch','Switch'])
-  ax[1].set_ylabel('Mean geometric propagation RTT (ms)')
- else:
-  for i,period in enumerate(('pre','post')):
-   values=[r['propagation_rtt_'+period+'_switch_ms'] for r in cases['baseline']]
-   ax[1].bar(i,percentile(values,50),color='#297f9f');ax[1].scatter([i]*len(values),values,s=18,color='#173e50',zorder=3)
-  ax[1].set_xticks([0,1],['Before switch','After switch']);ax[1].set_ylabel('Mean geometric propagation RTT (ms)')
-  ax[1].set_title('Before: −10 to −2 s; after: +2 to +10 s',fontsize=9)
- title='Relay selection: protocol latency and geometric light time' if controlled else 'Relay selection always enabled: observed before/after behavior'
+  aligned=np.array(aligned);ax.plot(centres,np.nanmedian(aligned,axis=0),label=label,color=color);ax.fill_between(centres,np.nanmin(aligned,axis=0),np.nanmax(aligned,axis=0),alpha=.15,color=color)
+ ax.axvline(0,color='gray',ls='--');ax.set_xlabel('Seconds from switch / matched control time' if controlled else 'Seconds from switch');ax.set_ylabel('TCP SRTT change from pre-event mean (ms)');ax.legend()
+ title='Relay selection: TCP latency around switch' if controlled else 'Relay selection always enabled: observed TCP latency around switch'
  fig.suptitle(title);save(fig,'switching')
 
 def main():
@@ -303,7 +272,7 @@ def main():
  save(fig,'udp-vs-tcp',rect=(0,.06,1,1))
  fig,ax=plt.subplots(1,2,figsize=(10,4));names=['baseline','service-loss-1.5','service-loss-3','feeder-loss-12','feeder-loss-24'];labels=['clear','service +1.5 dB','service +3 dB','feeder +12 dB','feeder +24 dB']
  bars(ax[0],names,'ul_sinr_db',labels);bars(ax[1],names,'srtt_ms',labels);ax[0].set_ylabel('Mean received UL SINR (dB)');ax[1].set_ylabel('Mean TCP SRTT (ms)');fig.suptitle('Link conditions: fixed service/feeder attenuation');save(fig,'link-conditions')
- plot_switching(cases,series,bars,save)
+ plot_switching(cases,series,save)
  page_count=7
  if manifest.get('preset')=='full':
   fig,axes=plt.subplots(1,2,figsize=(12,4));workloads=['probe','file','rpc','stream','iot','voip','iperf','cbr','onoff']
@@ -338,10 +307,9 @@ def main():
   'trainWindows':splits['train']['windows'],'testWindows':splits['test']['windows'],'features':splits['train']['features'],'radioFeatures':len(RADIO_FEATURES),'auditedMetricRunPairs':audit_count,
   'preset':manifest.get('preset','comparison'),'figurePages':page_count,'testReplicates':sorted(test_replicates(manifest)),
   'zeroDeliveryRuns':sum(r['application_zero_delivery'] for r in rows),
-  'outageRuns':sum(r['path_visible_fraction']<1 for r in rows),
   'rlcOverflowRuns':sum(r['rlc_tx_drop_dl_pdus']>0 or r['rlc_tx_drop_ul_pdus']>0 for r in rows),
-  'maxUlSlotPhaseErrorNs':max(r['max_ul_slot_arrival_error_ns'] for r in rows),'maxBoundaryOverlapNs':max(r['max_boundary_overlap_ns'] for r in rows),'minElevationDeg':min(r['min_elevation_deg'] for r in rows)}
+  'maxBoundaryOverlapNs':max(r['max_boundary_overlap_ns'] for r in rows)}
  (campaign/'validation.json').write_text(json.dumps(audit_summary,indent=2)+'\n')
- result={'validation':audit_summary,'caseMedians':{name:{key:med(name,key) for key in ('ul_pdcp_throughput_kbps','dl_pdcp_throughput_kbps','srtt_ms','srtt_p90_ms','ul_sinr_db','ul_tb_fail_pct','dl_sdu_delay_ms','propagation_rtt_ms','primary_movement_m','background_pdcp_throughput_kbps','ul_mcs','application_goodput_kbps','application_source_kbps','application_delivery_shortfall_pct')} for name in cases}}
+ result={'validation':audit_summary,'caseMedians':{name:{key:med(name,key) for key in ('ul_pdcp_throughput_kbps','dl_pdcp_throughput_kbps','srtt_ms','srtt_p90_ms','ul_sinr_db','ul_tb_fail_pct','dl_sdu_delay_ms','background_pdcp_throughput_kbps','ul_mcs','application_goodput_kbps','application_source_kbps','application_delivery_shortfall_pct')} for name in cases}}
  (campaign/'comparison-summary.json').write_text(json.dumps(clean(result),indent=2)+'\n');print(json.dumps(audit_summary,indent=2))
 if __name__=='__main__':main()

@@ -1,7 +1,9 @@
 # Running on TACC
 
-`satellite_study.sh` builds the scenario, collects datasets and trains the UNUM bucket
-forecasters on TACC (Vista, Lonestar6 or Stampede3). Queues are chosen from `$TACC_SYSTEM`.
+`satellite_study.sh` builds the scenario and prepares training datasets on
+TACC (Vista, Lonestar6 or Stampede3). Train the UNUM bucket forecasters on
+GenAI-ECE using [`scripts/genai/README.md`](../genai/README.md). Queues are chosen from
+`$TACC_SYSTEM`.
 
 **Allocation and machine.** The account `rishikavk` uses project ASC26140 on Vista.
 
@@ -38,12 +40,11 @@ ssh tacc-vista 'cd $WORK/wireless-simulation && bash scripts/tacc/satellite_stud
 ssh tacc-vista 'cd $WORK/wireless-simulation && bash scripts/tacc/satellite_study.sh setup'   # login node
 ssh tacc-vista 'cd $WORK/wireless-simulation && ACCOUNT=ASC26140 bash scripts/tacc/satellite_study.sh build'
 ssh tacc-vista 'cd $WORK/wireless-simulation && ACCOUNT=ASC26140 bash scripts/tacc/satellite_study.sh pilot'
-ssh tacc-vista 'cd $WORK/wireless-simulation && ACCOUNT=ASC26140 TRAIN=smoke bash scripts/tacc/satellite_study.sh train'
+ssh tacc-vista 'cd $WORK/wireless-simulation && DATASET=/path/to/finalized/windows ACCOUNT=ASC26140 bash scripts/tacc/satellite_study.sh prepare-train'
 ```
 
 * **`setup`** builds the venv and clones ns-3.48 and 5G-LENA v5.1 on the login node,
-  because compute nodes may have no outbound network. Chronos 2.x needs Python 3.10 or newer and
-  is skipped; `train_unum_buckets.py` does not use it.
+  because compute nodes may have no outbound network.
 * **`build`** runs `scripts/setup.sh --skip-deps --simulator-only` (patches, configure,
   build), then the smoke config and its bucketization. `SETUP_KEEP_SHELL_RC=1` stops
   `setup.sh` from editing `~/.bashrc`.
@@ -52,19 +53,20 @@ ssh tacc-vista 'cd $WORK/wireless-simulation && ACCOUNT=ASC26140 TRAIN=smoke bas
   Its sample-split windows are the default training dataset.
 * **`dataset`** runs any `run_dataset.py` campaign, for example
   `DATASET_ARGS="--preset full --stream --design-file scripts/dataset/short_dataset.json --out-dir $SCRATCH/wireless-simulation/short --run-prefix short"`.
-* **`train`** runs Transformer (delta and absolute targets), MLP and LSTM on `DATASET`
-  through PyLauncher.
-  * `TRAIN=full` uses the 1,505-run comparison training budget (w256, 60 epochs).
-  * `TRAIN=smoke` is 1 epoch.
-  * `GPU=1` uses `gh`.
-  * Finished models are skipped on resubmission.
+* **`prepare-train`** builds a paired raw-change dataset from `DATASET`'s saved
+  continuous run archives on a CPU node. Transfer both finalized window
+  directories to GenAI for GPU training.
+The paired dataset is written beside `DATASET` with the suffix `-delta-buckets`.
+To prepare it independently, run
+`python scripts/dataset/make_delta_bucket_dataset.py --source "$DATASET" --output "$DATASET-delta-buckets"`.
+This uses the same run IDs, window starts and train/validation/test split.
 
 **Chaining.** `AFTER=<job id>` makes a submitted job wait for another, for example
-`AFTER=<pilot id> TRAIN=smoke ... train`.
+`AFTER=<pilot id> ... prepare-train`.
 
-**Storage.** Data and models live in `$SCRATCH/wireless-simulation`, which is purged
+**Storage.** Data live in `$SCRATCH/wireless-simulation`, which is purged
 after 10 days without access. Copy results you keep to `$WORK`.
 
 **Existing datasets.** The 1,505-run datasets and the 70 GB `local/final-dataset` archive
-are not on TACC. To train on them, copy them with `rsync` to
+are not on TACC. To prepare them for training, copy them with `rsync` to
 `$SCRATCH/wireless-simulation/` and pass `DATASET=<windows directory>`.

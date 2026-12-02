@@ -13,7 +13,7 @@ public:
                  DataRate rate, uint32_t packetBytes, Time start, Time stop,
                  const std::string& csv);
     /** Attach periodic transport samples to the source socket. */
-    void SetMetrics(const std::string& csv, Ptr<NrPhyMetricsCollector> phy, Time start, Time end);
+    void SetMetrics(const std::string& csv, Time start, Time end);
     /** Return application bytes and progress status. */
     UeAppMetrics GetMetrics() const;
     /** Stop collector callbacks before destruction. */

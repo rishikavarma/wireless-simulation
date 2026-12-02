@@ -87,15 +87,6 @@ UeTcpClient::SetTcpTrace(const std::string& path)
     m_metrics.OpenTcpTrace(path);
 }
 
-/** Attach the shared PHY collector so TCP rows can include the most recently reported
- * downlink/uplink SINR.
- */
-void
-UeTcpClient::SetPhyMetrics(Ptr<NrPhyMetricsCollector> phy)
-{
-    m_metrics.SetPhyMetrics(phy);
-}
-
 /** Pass the inclusive metric recording interval to the UE collector without changing application
  * start/stop times.
  */

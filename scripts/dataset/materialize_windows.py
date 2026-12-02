@@ -20,7 +20,7 @@ from dataset_presets import (
     split_rng_runs,
     test_replicates,
 )
-from dataset_storage import atomic_json, atomic_npz, batches, window_token_runs
+from dataset_storage import atomic_json, atomic_npz, batches, validate_token_schema, window_token_runs
 from sample_windows import SPLITS, split_labels, window_starts
 
 
@@ -66,7 +66,9 @@ def materialize_by_sample(dataset_dir, out_dir, context, prediction,
                 saved.get('validationFraction') != validation_fraction)):
             raise ValueError('output contains a different dataset; choose a fresh --out-dir')
     columns = token_index['features']
+    validate_token_schema(token_index['sourceFeatures'], settings.get('tokenMode', 'rtt'))
     index = dict(format='sharded-npz-v1', sourceDataset=str(dataset_dir.resolve()),
+                 tokenization=dict(mode=settings.get('tokenMode', 'rtt')),
                  context=context, future=prediction, splitUnit='sample', splitSeed=seed,
                  windowStepRange=[1, context], testFraction=test_fraction,
                  validationFraction=validation_fraction,
@@ -180,7 +182,9 @@ def materialize(dataset_dir, out_dir, context, prediction, stride):
     held_out = test_replicates(manifest)
     seq_len = context + prediction
     columns = token_index['features']
+    validate_token_schema(token_index['sourceFeatures'], manifest['settings'].get('tokenMode', 'rtt'))
     index = dict(format='sharded-npz-v1', sourceDataset=str(dataset_dir.resolve()),
+                 tokenization=dict(mode=manifest['settings'].get('tokenMode', 'rtt')),
                  tokenIndex='token-runs-index.json', context=context,
                  future=prediction, windowStride=stride,
                  splitUnit='matched RNG run', testReplicates=sorted(held_out),
@@ -263,6 +267,7 @@ def materialize_by_profile(dataset_dir, out_dir, context, prediction, stride,
     if not partial and any({rng_of(run) for run in group} != expected_rng for group in by_case.values()):
         raise ValueError('each profile must have the same RNG replicate set')
     settings = manifest.get('settings', {})
+    validate_token_schema(token_index['sourceFeatures'], settings.get('tokenMode', 'rtt'))
     seed = settings.get('designSeed', 0) if seed is None else seed
     test_fraction = float(settings.get('testFraction', test_fraction))
     validation_fraction = float(settings.get('validationFraction', validation_fraction))
@@ -335,6 +340,7 @@ def materialize_by_profile(dataset_dir, out_dir, context, prediction, stride,
     seq_len = context + prediction
     shard_runs = settings.get('shardRuns') or 20
     index = dict(format='sharded-npz-v1', sourceDataset=str(dataset_dir.resolve()),
+                 tokenization=dict(mode=settings.get('tokenMode', 'rtt')),
                  context=context, future=prediction, windowStride=stride,
                  splitUnit='stratified-run', splitSeed=seed,
                  testFraction=test_fraction, validationFraction=validation_fraction,

@@ -114,6 +114,8 @@ def stream_campaign(root, out, manifest, batch_runs, calibration_runs,
     progress = json.loads(progress_path.read_text()) if progress_path.exists() else expected
     progress.setdefault('tokenRuns', {})
     progress.setdefault('emptyParts', [])
+    if 'sourceFeatureNames' in progress:
+        validate_token_schema(progress['sourceFeatureNames'], manifest['settings']['tokenMode'])
     for key in ('format', 'batchRuns', 'calibrationRuns', 'calibrationIds'):
         if progress[key] != expected[key]:
             raise ValueError('stream settings changed; resume with the original batch and calibration sizes')
@@ -259,6 +261,7 @@ def stream_campaign(root, out, manifest, batch_runs, calibration_runs,
                 # after all archives arrive rather than fitting on held-out data.
                 continue
             sample, names, ids, _ = load_run_windows(paths, seq_len=1, stride=1)
+            validate_token_schema(names, manifest['settings']['tokenMode'])
             if set(ids) != {rec['prefix'] for rec in group}:
                 raise ValueError('calibration run has no feature tokens')
             edges = fit_boundaries_on_train(sample, names, 50)
@@ -266,7 +269,7 @@ def stream_campaign(root, out, manifest, batch_runs, calibration_runs,
             progress['calibrationTokens'] = len(sample)
             progress['sourceFeatureNames'] = names
             progress['featureNames'] = [
-                name if name in ('base_rtt', 'is_udp') else name+'_bucket' for name in names]
+                name if name == 'is_udp' else name+'_bucket' for name in names]
             atomic_json(out/'dataset-boundaries.json', edges)
             del sample
         else:
@@ -303,7 +306,7 @@ def stream_campaign(root, out, manifest, batch_runs, calibration_runs,
             rtt_dir = out/'rtt-samples'
             measurement_dir.mkdir(exist_ok=True)
             rtt_dir.mkdir(exist_ok=True)
-            measurement_columns = ('time_s', 'minrtt', 'last_rtt_sample', 'rtt_update_count',
+            measurement_columns = ('time_s', 'base_rtt', 'rtt_update_count',
                                    'cwnd_bytes', 'sent_bytes', 'acked_bytes', 'lost_bytes')
             for rec in group:
                 prefix = rec['prefix']
@@ -353,6 +356,7 @@ def stream_campaign(root, out, manifest, batch_runs, calibration_runs,
         return
 
     index = dict(format='sharded-npz-v1', context=10, future=10,
+                 tokenization=dict(mode=manifest['settings']['tokenMode']),
                  splitUnit='matched RNG run', testReplicates=sorted(held_out),
                  testRngRuns=sorted(test_rng), trainRngRuns=sorted(train_rng),
                  windowStride=manifest['settings']['windowStride'],
@@ -401,7 +405,7 @@ def stream_campaign(root, out, manifest, batch_runs, calibration_runs,
     if manifest['settings'].get('tcpOnly'):
         atomic_json(out/'tcp-measurements-index.json', dict(
             format='tcp-measurements-csv-gz-v1',
-            columns=['time_s', 'minrtt', 'last_rtt_sample', 'rtt_update_count',
+            columns=['time_s', 'base_rtt', 'rtt_update_count',
                      'cwnd_bytes', 'sent_bytes', 'acked_bytes', 'lost_bytes'],
             runs={r['prefix']:dict(measurements='tcp-measurements/'+r['prefix']+'.csv.gz',
                                    rttSamples='rtt-samples/'+r['prefix']+'.csv.gz') for r in runs}))
@@ -479,11 +483,21 @@ def vector_tokenize(values, names, edges):
     columns = []
     for j, name in enumerate(names):
         plane = values[:, :, j]
-        direct = name in ('base_rtt', 'is_udp')
+        direct = name == 'is_udp'
         columns.append(name if direct else name + '_bucket')
         tokens[:, :, j] = plane if direct else np.searchsorted(edges[name], plane, side='right')
         tokens[:, :, j][np.isnan(plane)] = np.nan
     return tokens, columns
+
+
+def validate_token_schema(names, mode):
+    """Reject archived tokens whose RTT features do not match their token mode."""
+    if 'minrtt' in names or 'min_rtt' in names:
+        raise ValueError('minrtt is retired; regenerate the token dataset')
+    if mode == 'rtt' and 'base_rtt' in names:
+        raise ValueError('RTT tokens must omit base_rtt; regenerate the token dataset')
+    if mode == 'fixed' and 'base_rtt' not in names:
+        raise ValueError('fixed tokens must contain base_rtt; regenerate the token dataset')
 
 
 def post_sharded(root, out, manifest):
@@ -501,6 +515,7 @@ def post_sharded(root, out, manifest):
     names = None
     for group in batches(groups['train'], config['shardRuns']):
         values, schema, _, _ = load_run_windows(paths(group), seq_len=1, stride=1)
+        validate_token_schema(schema, config['tokenMode'])
         if names is not None and names != schema:
             raise ValueError('feature schema changed between training batches')
         names = schema
@@ -517,6 +532,7 @@ def post_sharded(root, out, manifest):
     del sample_values, sample_keys
     (out/'dataset-boundaries.json').write_text(json.dumps(edges, indent=2)+'\n')
     index = dict(format='sharded-npz-v1', context=10, future=10,
+        tokenization=dict(mode=config['tokenMode']),
         splitUnit='matched RNG run', testReplicates=sorted(held_out),
         testRngRuns=sorted(test_rng), trainRngRuns=sorted(train_rng),
         windowStride=config['windowStride'], source_feature_names=names,

@@ -5,21 +5,22 @@ The ns-3 run keeps writing one TCP row every 5 ms. This script reads those
 rows (and optional SINR traces) and writes one token per window. The window
 comes from output.token* in config.json.
 
-Min-RTT aggregation (default for TCP):
-  1. Size each window from the **current** min RTT (``rtt_rate * srtt``) at
+Base-RTT aggregation (default for TCP):
+  1. Size each window from the **current** base RTT at
      the first sample of the buffer (not locked for the whole flow).
   2. Accumulate fine-grained samples until wall time >= that window RTT.
   3. Collapse the buffer with a **time-weighted mean**
-     ``sum(feature * dt) / sum(dt)`` (``lost`` = delta, ``ca_state`` = mode).
-  4. Emit one token; ``base_rtt`` is a model-facing alias for the measured
-     ``minrtt`` used to size that token. It is not a second RTT measurement.
+     ``sum(feature * dt) / sum(dt)`` (``ca_state`` = mode).
+  4. Emit one token without the RTT used to define its boundary.
+
+Fixed-time tokens retain the latest measured ``base_rtt`` in each window.
 
 UDP RTT aggregation uses ``tokenRttColumn=pdcp_2xdelay``: twice the latest
 completed one-second mean DL PDCP SDU delay (``DRB.RlcSduDelayDl_us``), held
 across 5 ms samples until the next KPI bin. Missing delay bins fall back to
 ``tokenMissingRttS``.
 
-Set ``output.tokenRttLock`` true to freeze min RTT from the first sample
+Set ``output.tokenRttLock`` true to freeze base RTT from the first sample
 (UNUM CC runtime). Set ``tokenRttColumn`` to ``srtt`` to size windows on
 smoothed RTT. ``tokenAggregate`` may be ``weighted`` (default), ``mean``, or
 ``last``.
@@ -36,7 +37,7 @@ import sys
 from pathlib import Path
 
 
-MINRTT_ALIASES = ("minrtt", "min_rtt", "base_rtt")
+BASE_RTT_ALIASES = ("base_rtt", "minrtt", "min_rtt")
 PDCP_2XDELAY_COLUMN = "pdcp_2xdelay"
 PDCP_DELAY_KPI_COLUMN = "DRB.RlcSduDelayDl_us"
 
@@ -70,17 +71,34 @@ def read_csv(path):
     return fields, rows
 
 
-def hold_last(samples, end_us):
-    """Scan time-ordered PHY samples up to the requested microsecond boundary and return the last
-    observed SINR, or None before the first report.
+def attach_sinr_means(tokens, sinr_dl, sinr_ul):
+    """Use the mean of PHY reports in each token, carrying the last token mean through gaps.
+
+    Reports at a token's end belong to the next token. A direction remains missing
+    until its first in-token report, including across empty fixed-time windows.
     """
-    found = None
-    for sample in samples:
-        if microseconds(sample["time_s"]) <= end_us:
-            found = sample["sinr_db"]
-        else:
-            break
-    return found
+    for key, samples in (("sinr_dl_db", sinr_dl), ("sinr_ul_db", sinr_ul)):
+        reports = []
+        for row in samples:
+            try:
+                time_s, value = float(row["time_s"]), float(row["sinr_db"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(time_s) and math.isfinite(value):
+                reports.append((microseconds(time_s), value))
+        reports.sort(key=lambda item: item[0])
+        times = [time_us for time_us, _ in reports]
+        last_mean = None
+        for token in tokens:
+            start_us = microseconds(token["t_start_s"])
+            end_us = microseconds(token["t_end_s"])
+            left = bisect.bisect_left(times, start_us)
+            right = bisect.bisect_left(times, end_us)
+            values = [value for _, value in reports[left:right]]
+            if values:
+                last_mean = sum(values) / len(values)
+            token[key] = last_mean
+    return tokens
 
 
 def microseconds(seconds):
@@ -141,18 +159,6 @@ def most_frequent(values):
             best = value
             best_count = count
     return best
-
-
-def difference(values):
-    """Subtract the first observed value from the last, returning zero for one sample and None
-    when all values are missing.
-    """
-    present = [value for value in values if value is not None]
-    if not present:
-        return None
-    if len(present) == 1:
-        return 0.0
-    return present[-1] - present[0]
 
 
 def _finite_positive(value):
@@ -218,21 +224,20 @@ def load_kpi_rows(path):
 def window_rtt_units(row, rtt_column):
     """RTT used to size tokens, in the same Sage units as ``srtt``.
 
-    ``minrtt`` / ``min_rtt`` / ``base_rtt`` resolve to ``rtt_rate * srtt``
-    (minimum RTT). ``pdcp_2xdelay`` and any other name are read as plain
+    ``base_rtt`` is the measured minimum RTT. Legacy ``minrtt`` traces can
+    supply the same measurement. ``pdcp_2xdelay`` and other names are read as plain
     columns on the row (non-finite / non-positive → 0).
     """
-    if rtt_column in MINRTT_ALIASES:
-        direct = row.get('minrtt')
-        if direct is not None and math.isfinite(float(direct)) and float(direct) > 0:
-            return float(direct)
-        if 'minrtt' in row:
+    if rtt_column in BASE_RTT_ALIASES:
+        for name in BASE_RTT_ALIASES:
+            value = _finite_positive(row.get(name))
+            if value is not None:
+                return value
+        if any(name in row for name in BASE_RTT_ALIASES):
             return 0.0
-        srtt = row.get("srtt")
-        rtt_rate = row.get("rtt_rate")
-        if srtt is None or rtt_rate is None:
-            return 0.0
-        return float(rtt_rate) * float(srtt)
+        srtt = _finite_positive(row.get("srtt"))
+        rtt_rate = _finite_positive(row.get("rtt_rate"))
+        return srtt * rtt_rate if srtt is not None and rtt_rate is not None else 0.0
     value = _finite_positive(row.get(rtt_column))
     return 0.0 if value is None else value
 
@@ -255,10 +260,9 @@ def sample_dts_s(times_us):
     return dts
 
 
-def collapse_group(group, dts, feature_keys, aggregate, locked_base_rtt_units):
-    """Build one token from a sample group: record its time span, use mode for congestion state
-    and first-to-last change for cumulative loss, and aggregate other fields by the selected
-    mean/last rule.
+def collapse_group(group, dts, feature_keys, aggregate):
+    """Build one token from a sample group: record its time span, use mode for congestion state,
+    and aggregate other fields by the selected mean/last rule.
     """
     start_us = microseconds(group[0]["time_s"])
     end_us = microseconds(group[-1]["time_s"]) + microseconds(dts[-1])
@@ -269,24 +273,17 @@ def collapse_group(group, dts, feature_keys, aggregate, locked_base_rtt_units):
         "window_s": (end_us - start_us) / 1e6,
         "n_samples": float(len(group)),
     }
-    if locked_base_rtt_units is not None:
-        token["base_rtt"] = locked_base_rtt_units
     for key in feature_keys:
         series = [row[key] for row in group]
-        if key == "minrtt":
-            token[key] = next((value for value in series if value is not None and
-                               math.isfinite(float(value)) and float(value) > 0), None)
-        elif key == "last_rtt_sample":
-            token[key] = next((value for value in reversed(series) if value is not None and
-                               math.isfinite(float(value))), None)
-        elif key in ("rtt_update_count", "sent_bytes", "acked_bytes", "lost_bytes"):
+        if key == "base_rtt":
+            token[key] = next((value for value in reversed(series)
+                               if _finite_positive(value) is not None), None)
+        elif key in ("sent_bytes", "acked_bytes", "lost_bytes"):
             observed = [float(value) for value in series if value is not None and
                         math.isfinite(float(value))]
             token[key] = sum(observed) if observed else None
         elif key == "ca_state":
             token[key] = most_frequent(series)
-        elif key == "lost":
-            token[key] = difference(series)
         elif aggregate == "last":
             token[key] = series[-1]
         elif aggregate == "mean":
@@ -305,7 +302,7 @@ def fold(tcp_rows, feature_keys, sinr_dl, sinr_ul, cfg):
     min_s = float(cfg_get(cfg, "output.tokenMinS", 0.005))
     missing_rtt_s = float(cfg_get(cfg, "output.tokenMissingRttS", min_s))
     aggregate = cfg_get(cfg, "output.tokenAggregate", "weighted")
-    rtt_column = cfg_get(cfg, "output.tokenRttColumn", "minrtt")
+    rtt_column = cfg_get(cfg, "output.tokenRttColumn", "base_rtt")
     seconds_per_unit = float(cfg_get(cfg, "output.tokenRttSecondsPerUnit", 0.1))
     lock_rtt = bool(cfg_get(cfg, "output.tokenRttLock", False))
     if mode not in ("rtt", "fixed"):
@@ -316,6 +313,18 @@ def fold(tcp_rows, feature_keys, sinr_dl, sinr_ul, cfg):
         raise SystemExit(
             f"output.tokenAggregate must be weighted, mean, or last, got {aggregate}"
         )
+
+    feature_keys = [key for key in feature_keys
+                    if key not in ("minrtt", "min_rtt", "last_rtt_sample", "lost",
+                                   "time_delta", "tcp_rtt_update_age_s", "rtt_update_count",
+                                   "sinr_dl_db", "sinr_ul_db")
+                    and (mode == "fixed" or key != "base_rtt")]
+    if mode == "fixed" and "base_rtt" not in feature_keys:
+        feature_keys.insert(0, "base_rtt")
+    for row in tcp_rows:
+        if _finite_positive(row.get("base_rtt")) is None:
+            units = window_rtt_units(row, "base_rtt")
+            row["base_rtt"] = units if units > 0 else None
 
     times_us = [microseconds(row["time_s"]) for row in tcp_rows]
     dts = sample_dts_s(times_us)
@@ -344,7 +353,7 @@ def fold(tcp_rows, feature_keys, sinr_dl, sinr_ul, cfg):
                 group_dts.append(dts[index])
                 index += 1
             if group:
-                token = collapse_group(group, group_dts, feature_keys, aggregate, None)
+                token = collapse_group(group, group_dts, feature_keys, aggregate)
             else:
                 token = {key: None for key in feature_keys}
                 token['n_samples'] = 0
@@ -352,14 +361,11 @@ def fold(tcp_rows, feature_keys, sinr_dl, sinr_ul, cfg):
             token["token"] = float(len(tokens))
             token["t_end_s"] = end_us / 1e6
             token["window_s"] = (end_us - start_us) / 1e6
-            if "sinr_dl_db" not in feature_keys:
-                token["sinr_dl_db"] = hold_last(sinr_dl, end_us)
-                token["sinr_ul_db"] = hold_last(sinr_ul, end_us)
             tokens.append(token)
             start_us = end_us
-        return tokens
+        return attach_sinr_means(tokens, sinr_dl, sinr_ul)
 
-    # RTT mode: accumulate until the measured min RTT for this window.
+    # RTT mode: accumulate until the measured base RTT for this window.
     locked_units = None
     locked_window_s = None
     buffer = []
@@ -389,18 +395,11 @@ def fold(tcp_rows, feature_keys, sinr_dl, sinr_ul, cfg):
 
         if accumulated_s + 1e-15 >= target_s:
             end_us = microseconds(buffer[-1]["time_s"])
-            # Keep this window's measured min RTT in UNUM's base_rtt input slot.
-            token_base = locked_units if locked_units is not None else None
-            token = collapse_group(
-                buffer, buffer_dts, feature_keys, aggregate, token_base
-            )
+            token = collapse_group(buffer, buffer_dts, feature_keys, aggregate)
             token["token"] = float(len(tokens))
             # Report the target window length UNUM aimed for (not just span of samples).
             token["window_s"] = target_s
             token["t_end_s"] = token["t_start_s"] + target_s
-            if "sinr_dl_db" not in feature_keys:
-                token["sinr_dl_db"] = hold_last(sinr_dl, end_us)
-                token["sinr_ul_db"] = hold_last(sinr_ul, end_us)
             tokens.append(token)
             buffer = []
             buffer_dts = []
@@ -410,7 +409,7 @@ def fold(tcp_rows, feature_keys, sinr_dl, sinr_ul, cfg):
                 locked_window_s = None
 
     # Drop a trailing partial window (UNUM only emits when the base-RTT budget fills).
-    return tokens
+    return attach_sinr_means(tokens, sinr_dl, sinr_ul)
 
 
 def write_tokens(path, tokens, feature_keys, cfg):
@@ -419,28 +418,24 @@ def write_tokens(path, tokens, feature_keys, cfg):
     """
     mode = cfg_get(cfg, "output.tokenMode", "rtt")
     aggregate = cfg_get(cfg, "output.tokenAggregate", "weighted")
-    rtt_column = cfg_get(cfg, "output.tokenRttColumn", "minrtt")
+    rtt_column = cfg_get(cfg, "output.tokenRttColumn", "base_rtt")
     lock_rtt = bool(cfg_get(cfg, "output.tokenRttLock", False))
-    extra = []
-    if tokens and "base_rtt" in tokens[0] and "base_rtt" not in feature_keys:
-        extra.append("base_rtt")
-    if "sinr_dl_db" not in feature_keys:
-        extra.extend(["sinr_dl_db", "sinr_ul_db"])
-    # Stable header: meta, optional locked base_rtt, sage features, sinr.
+    feature_keys = [key for key in feature_keys
+                    if key not in ("lost", "time_delta", "tcp_rtt_update_age_s",
+                                   "rtt_update_count", "sinr_dl_db", "sinr_ul_db")]
+    # Stable header: timing, selected measurements, then SINR.
     header = ["token", "t_start_s", "t_end_s", "window_s", "n_samples"]
-    if "base_rtt" in extra:
-        header.append("base_rtt")
     header.extend(feature_keys)
-    header.extend([k for k in extra if k != "base_rtt"])
+    header.extend(["sinr_dl_db", "sinr_ul_db"])
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="") as handle:
         handle.write(
             f"# One token per window. mode={mode} aggregate={aggregate} "
             f"rtt_column={rtt_column} lock_rtt={bool(lock_rtt)}. "
-            "minrtt windows use current rtt_rate*srtt unless lock_rtt; "
+            "base_rtt windows use the current measured minimum unless lock_rtt; "
             "pdcp_2xdelay windows use 2x the latest 1 s DL PDCP delay average; "
-            "time-weighted mean (lost=delta, ca_state=mode). "
-            "SINR is hold-last at the last sample in the window.\n"
+            "time-weighted mean (ca_state=mode). "
+            "SINR is the mean of PHY reports in each token, carrying the last token mean when no reports arrive.\n"
         )
         writer = csv.DictWriter(handle, fieldnames=header, extrasaction="ignore")
         writer.writeheader()
@@ -471,9 +466,15 @@ def main():
 
     cfg = load_config(args.config)
     tcp_fields, tcp_rows = read_csv(args.tcp)
-    feature_keys = [key for key in tcp_fields if key != "time_s"]
     mode = cfg_get(cfg, "output.tokenMode", "rtt")
-    rtt_column = cfg_get(cfg, "output.tokenRttColumn", "minrtt")
+    feature_keys = [key for key in tcp_fields
+                    if key not in ("time_s", "minrtt", "min_rtt", "last_rtt_sample", "lost",
+                                   "time_delta", "tcp_rtt_update_age_s", "rtt_update_count",
+                                   "sinr_dl_db", "sinr_ul_db")
+                    and (mode == "fixed" or key != "base_rtt")]
+    if mode == "fixed" and "base_rtt" not in feature_keys:
+        feature_keys.insert(0, "base_rtt")
+    rtt_column = cfg_get(cfg, "output.tokenRttColumn", "base_rtt")
     if mode == "rtt" and rtt_column == PDCP_2XDELAY_COLUMN:
         tcp_path = Path(args.tcp)
         kpi_path = tcp_path.parent / (tcp_path.name.removesuffix("-tcp.csv") + "-kpis.csv")

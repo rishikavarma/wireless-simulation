@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # One-shot setup for the satellite (sat-bs-handset) ns-3 scenario: install
-# PyTorch, Transformers, and Chronos, then build dependencies, clone ns-3-dev
+# PyTorch and dataset dependencies, then build dependencies, clone ns-3-dev
 # + 5G-LENA nr, symlink the scenario, configure, build, and smoke-test.
 #
 # Usage:
@@ -106,7 +106,7 @@ else
 fi
 
 if [[ "$SIMULATOR_ONLY" -eq 0 ]]; then
-echo "==> Installing PyTorch, Transformers, and Chronos"
+echo "==> Installing PyTorch and dataset dependencies"
 # Do this before the ns-3 build. The CPU wheel avoids the large CUDA package
 # on machines without a GPU; an existing matching torch is left in place.
 if python3 -c 'import torch' >/dev/null 2>&1; then
@@ -119,16 +119,6 @@ else
     fi
 fi
 python3 -m pip install --user -r "$ROOT_DIR/requirements.txt"
-python3 - <<'PY'
-from huggingface_hub import snapshot_download
-import torch
-import transformers
-import chronos
-
-path = snapshot_download("amazon/chronos-t5-tiny")
-print(f"    torch {torch.__version__}; transformers {transformers.__version__}")
-print(f"    chronos {chronos.__name__}; weights {path}")
-PY
 fi
 
 echo "==> Ensuring CMake >= 3.25"

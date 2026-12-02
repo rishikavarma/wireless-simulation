@@ -9,7 +9,8 @@ overlapping or non-overlapping windows of length ``context + prediction``
   sequence[:, context:]   — subsequent tokens to predict
 
 Default vector layout is UNUM multi-head style for **all** collected features:
-``base_rtt`` and ``is_udp`` stay direct values; other features contribute bucket indices.
+``base_rtt`` appears only for fixed tokens and contributes a bucket index.
+``is_udp`` stays a direct value.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ def continuous_feature_names(fieldnames: list[str]) -> list[str]:
     """
     names = []
     for name in fieldnames:
-        if name in META_KEYS or name.endswith("_bucket"):
+        if name in META_KEYS or name.endswith("_bucket") or name in ("minrtt", "min_rtt", "last_rtt_sample"):
             continue
         names.append(name)
     # Prefer UNUM-ish order: base_rtt first when present.
@@ -45,8 +46,8 @@ def continuous_feature_names(fieldnames: list[str]) -> list[str]:
 def build_matrix(
     rows: list[dict], feature_names: list[str], mode: str
 ) -> tuple[np.ndarray, list[str]]:
-    """Build a time-by-feature array in continuous, bucket-only, or mixed mode; keep base_rtt
-    continuous in mixed mode and preserve missing cells as NaN.
+    """Build a time-by-feature array in continuous, bucket-only, or mixed mode;
+    preserve missing cells as NaN.
     """
     if mode == "values":
         cols = list(feature_names)
@@ -59,7 +60,7 @@ def build_matrix(
         return data, cols
 
     if mode == "buckets":
-        bucket_names = [name for name in feature_names if name != "base_rtt"]
+        bucket_names = [name for name in feature_names if name != "is_udp"]
         cols = [name if name == "is_udp" else f"{name}_bucket" for name in bucket_names]
         data = np.full((len(rows), len(cols)), np.nan, dtype=np.float64)
         for i, row in enumerate(rows):
@@ -71,17 +72,17 @@ def build_matrix(
                     data[i, j] = float(val)
         return data, cols
 
-    # multi: base_rtt and is_udp direct, other features as bucket indices.
+    # multi: is_udp direct, other features as bucket indices.
     cols: list[str] = []
     for name in feature_names:
-        if name in ("base_rtt", "is_udp"):
+        if name == "is_udp":
             cols.append(name)
         else:
             cols.append(f"{name}_bucket")
     data = np.full((len(rows), len(cols)), np.nan, dtype=np.float64)
     for i, row in enumerate(rows):
         for j, name in enumerate(feature_names):
-            if name in ("base_rtt", "is_udp"):
+            if name == "is_udp":
                 val = row.get(name)
             else:
                 val = row.get(f"{name}_bucket")
@@ -147,7 +148,7 @@ def main() -> int:
         "--mode",
         choices=("multi", "buckets", "values"),
         default="multi",
-        help="vector layout: multi=base_rtt float + other buckets (UNUM); "
+        help="vector layout: multi=is_udp direct + other buckets; "
         "buckets=only bucket ids; values=all continuous",
     )
     args = parser.parse_args()

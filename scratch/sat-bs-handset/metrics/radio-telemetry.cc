@@ -3,7 +3,6 @@
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-pdcp-header.h"
 #include "ns3/nr-pdcp-tag.h"
-#include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-radio-bearer-info.h"
 #include <cmath>
 #include <iomanip>
@@ -18,7 +17,7 @@ void RadioTelemetry::Connect(const MetricOutputPaths& paths, const ScenarioConfi
     if (sim.payloadTraces) m_payload.open(stem + "-mac-payloads.csv");
     NS_ABORT_MSG_IF(!m_events || !m_tb || !m_kpi, "cannot open radio telemetry");
     m_events << "time_s,event,direction,rnti,lcid,sequence_number,size_bytes,value,details\n";
-    m_tb << "time_s,event,direction,rnti,tb_bytes,mac_bytes,mcs,rv,ndi,harq_id,prbs,num_symbols,sinr_db,tbler,crc_pass_model\n";
+    m_tb << "time_s,event,direction,rnti,tb_bytes,mac_bytes,mcs,rv,ndi,prbs,num_symbols,sinr_db,tbler,crc_pass_model,harq_process\n";
     m_kpi << "time_s,interval_s,ue_index,rnti,DRB.PdcpSduVolumeDL_kB,DRB.PdcpSduVolumeUL_kB,DRB.RlcSduDelayDl_us,RRU.PrbTotDl,RRU.PrbTotUl,DRB.UEThpDl_Mbps,DRB.UEThpUl_Mbps,dl_prb_symbols,ul_prb_symbols,dl_delay_samples,rlc_tx_drop_dl_pdus,rlc_tx_drop_ul_pdus,rlc_tx_drop_dl_bytes,rlc_tx_drop_ul_bytes,rnti_history\n";
     if (m_payload) m_payload << "time_s,event,direction,rnti,packet_uid,size_bytes,hex\n";
     for (auto* f : {&m_events,&m_tb,&m_kpi,&m_payload}) *f << std::setprecision(12);
@@ -31,12 +30,19 @@ void RadioTelemetry::Connect(const MetricOutputPaths& paths, const ScenarioConfi
             rrc->TraceConnectWithoutContext(name, MakeCallback(&RadioTelemetry::Rrc,this).Bind(std::string(name)));
         rrc->TraceConnectWithoutContext("DrbCreated", MakeCallback(&RadioTelemetry::Drb,this));
         for (uint8_t b=0;b<2;++b) {
-            auto phy=NrHelper::GetUePhy(dev,b)->GetSpectrumPhy();
+            auto uePhy=NrHelper::GetUePhy(dev,b);
+            NS_ABORT_MSG_IF(!uePhy->TraceConnectWithoutContext("CqiFeedbackTrace",
+                MakeCallback(&RadioTelemetry::DlCqi,this).Bind(dev->GetImsi(),b)),
+                "UE PHY CQI feedback trace is unavailable");
+            NS_ABORT_MSG_IF(!uePhy->TraceConnectWithoutContext("UePhyRxedCtrlMsgsTrace",
+                MakeCallback(&RadioTelemetry::DlDciRx,this).Bind(dev->GetImsi())),
+                "UE PHY received-control trace is unavailable");
+            auto phy=uePhy->GetSpectrumPhy();
             phy->TraceConnectWithoutContext("TxTransportBlock", MakeCallback(&RadioTelemetry::Tx,this).Bind(false,
                 NrHelper::GetGnbMac(gnbs.Get(0),b)->GetNumRbPerRbg(),NrHelper::GetGnbPhy(gnbs.Get(0),b)->GetRbNum()));
             phy->TraceConnectWithoutContext("RxPacketTraceUe",MakeCallback(&RadioTelemetry::Rx,this).Bind(true));
             phy->TraceConnectWithoutContext("RxMacPdu",MakeCallback(&RadioTelemetry::MacRx,this).Bind(true));
-            phy->TraceConnectWithoutContext("NtnBoundaryOverlap",MakeCallback(&RadioTelemetry::Boundary,this).Bind(true));
+            phy->TraceConnectWithoutContext("NtnBoundaryOverlap",MakeCallback(&RadioTelemetry::Boundary,this).Bind(true,i,b));
             phy->TraceConnectWithoutContext("HarqDecision",MakeCallback(&RadioTelemetry::Harq,this).Bind(true));
             auto mac=NrHelper::GetUeMac(dev,b);
             mac->TraceConnectWithoutContext("ConnectedRaMsg3",MakeCallback(&RadioTelemetry::ConnectedRaMsg3,this));
@@ -52,7 +58,7 @@ void RadioTelemetry::Connect(const MetricOutputPaths& paths, const ScenarioConfi
             NrHelper::GetGnbMac(gnbs.Get(0),b)->GetNumRbPerRbg(),NrHelper::GetGnbPhy(gnbs.Get(0),b)->GetRbNum()));
         phy->TraceConnectWithoutContext("RxPacketTraceGnb",MakeCallback(&RadioTelemetry::Rx,this).Bind(false));
         phy->TraceConnectWithoutContext("RxMacPdu",MakeCallback(&RadioTelemetry::MacRx,this).Bind(false));
-        phy->TraceConnectWithoutContext("NtnBoundaryOverlap",MakeCallback(&RadioTelemetry::Boundary,this).Bind(false));
+        phy->TraceConnectWithoutContext("NtnBoundaryOverlap",MakeCallback(&RadioTelemetry::Boundary,this).Bind(false,0u,b));
         phy->TraceConnectWithoutContext("HarqDecision",MakeCallback(&RadioTelemetry::Harq,this).Bind(false));
     }
     m_tick=Simulator::Schedule(m_period,&RadioTelemetry::Tick,this);
@@ -114,34 +120,52 @@ void RadioTelemetry::Control(std::string event,uint64_t imsi,SfnSf,uint16_t cell
     }
     m_events<<'\n';
 }
+void RadioTelemetry::DlCqi(uint64_t imsi,uint8_t bwp,uint16_t rnti,uint8_t cqi,uint8_t,uint8_t) {
+    m_events<<Simulator::Now().GetSeconds()<<",PHY_DL_CQI_GENERATED,DL,"<<rnti
+            <<",,,,"<<+cqi<<",imsi="<<imsi<<";bwp="<<+bwp<<'\n';
+}
+void RadioTelemetry::DlDciRx(uint64_t imsi,SfnSf,uint16_t cell,uint16_t rnti,uint8_t bwp,Ptr<const NrControlMessage> msg) {
+    if (msg->GetMessageType()!=NrControlMessage::DL_DCI) return;
+    auto grant=DynamicCast<NrDlDciMessage>(ConstCast<NrControlMessage>(msg));
+    auto dci=grant->GetDciInfoElement();
+    // The UE PHY trace fires before filtering grants addressed to other UEs.
+    if (!dci || !dci->m_rnti || dci->m_rnti!=rnti || dci->m_type!=DciInfoElementTdma::DATA) return;
+    m_events<<Simulator::Now().GetSeconds()<<",PHY_DL_DCI_RX,DL,"<<rnti
+            <<",,,"<<dci->m_tbSize<<','<<+dci->m_mcs<<",imsi="<<imsi
+            <<";cell="<<cell<<";bwp="<<+bwp<<";harq_process="<<+dci->m_harqProcess
+            <<";num_symbols="<<+dci->m_numSym<<";k0_slots="<<grant->GetKDelay()
+            <<";k1_slots="<<grant->GetK1Delay()<<'\n';
+}
 void RadioTelemetry::Tx(bool dl,uint32_t rbPerRbg,uint32_t rbCount,Ptr<const PacketBurst> burst,std::shared_ptr<DciInfoElementTdma> dci) {
     uint32_t prbs=0;
     for(uint32_t i=0;i<dci->m_rbgBitmask.size();++i)
         if(dci->m_rbgBitmask[i]) prbs+=std::min(rbPerRbg,rbCount-std::min(rbCount,i*rbPerRbg));
     auto& c=m_counts[dci->m_rnti];
     (dl?c.prbDl:c.prbUl)+=prbs; (dl?c.symDl:c.symUl)+=prbs*dci->m_numSym;
-    m_tb<<Simulator::Now().GetSeconds()<<",TX,"<<(dl?"DL":"UL")<<','<<dci->m_rnti<<','<<dci->m_tbSize<<','<<(burst?burst->GetSize():0)<<','<<+dci->m_mcs<<','<<+dci->m_rv<<','<<+dci->m_ndi<<','<<+dci->m_harqProcess<<','<<prbs<<','<<+dci->m_numSym<<",nan,nan,nan\n";
+    m_tb<<Simulator::Now().GetSeconds()<<",TX,"<<(dl?"DL":"UL")<<','<<dci->m_rnti<<','<<dci->m_tbSize<<','<<(burst?burst->GetSize():0)<<','<<+dci->m_mcs<<','<<+dci->m_rv<<','<<+dci->m_ndi<<','<<prbs<<','<<+dci->m_numSym<<",nan,nan,nan,"<<+dci->m_harqProcess<<'\n';
     if (burst && m_payload.is_open()) for(auto packet:burst->GetPackets()) Payload("TX_MAC_PDU",dl,dci->m_rnti,packet);
 }
 void RadioTelemetry::Rx(bool dl,RxPacketTraceParams p) {
     auto key=std::make_tuple(dl,p.m_rnti,p.m_frameNum,p.m_subframeNum,p.m_slotNum,p.m_symStart);
     if (!m_seen.insert(key).second) return;
-    m_tb<<Simulator::Now().GetSeconds()<<",RX,"<<(dl?"DL":"UL")<<','<<p.m_rnti<<','<<p.m_tbSize<<",nan,"<<+p.m_mcs<<','<<+p.m_rv<<",nan,nan,"<<p.m_rbAssignedNum<<','<<+p.m_numSym<<','<<10*std::log10(p.m_sinr)<<','<<p.m_tbler<<','<<!p.m_corrupt<<'\n';
+    m_tb<<Simulator::Now().GetSeconds()<<",RX,"<<(dl?"DL":"UL")<<','<<p.m_rnti<<','<<p.m_tbSize<<",nan,"<<+p.m_mcs<<','<<+p.m_rv<<",nan,"<<p.m_rbAssignedNum<<','<<+p.m_numSym<<','<<10*std::log10(p.m_sinr)<<','<<p.m_tbler<<','<<!p.m_corrupt<<",nan\n";
 }
 void RadioTelemetry::MacRx(bool dl,Ptr<const Packet> packet,uint16_t rnti,bool corrupt) {
     if (!corrupt && m_payload.is_open()) Payload("RX_MAC_PDU_MODEL_OK",dl,rnti,packet);
 }
-void RadioTelemetry::Boundary(bool dl,Time overlap) {
-    m_events<<Simulator::Now().GetSeconds()<<",NTN_BOUNDARY_NS,"<<(dl?"DL":"UL")<<",,,,,"<<overlap.GetNanoSeconds()<<",\n";
+void RadioTelemetry::Boundary(bool dl,uint32_t receiverIndex,uint8_t bwp,Time overlap) {
+    m_events<<Simulator::Now().GetSeconds()<<",NTN_BOUNDARY_NS,"<<(dl?"DL":"UL")
+            <<",,,,,"<<overlap.GetNanoSeconds()<<",scope="<<(dl?"ue":"gnb")
+            <<';'<<(dl?"ue_index=":"gnb_index=")<<receiverIndex<<";bwp="<<+bwp<<'\n';
 }
-void RadioTelemetry::Harq(bool dl,uint16_t rnti,uint8_t process,bool ack) {
-    m_events<<Simulator::Now().GetSeconds()<<",HARQ_GENERATED,"<<(dl?"DL":"UL")<<','<<rnti<<",,,,"<<ack<<",process="<<+process<<'\n';
+void RadioTelemetry::Harq(bool dl,uint16_t rnti,uint8_t /*process*/,bool ack) {
+    m_events<<Simulator::Now().GetSeconds()<<",HARQ_GENERATED,"<<(dl?"DL":"UL")<<','<<rnti<<",,,,"<<ack<<",\n";
 }
 void RadioTelemetry::Pdu(bool pdcp,bool dl,bool tx,uint16_t rnti,uint8_t lcid,Ptr<const Packet> packet) {
-    int sn=-1; uint32_t headerBytes=0;
-    if (pdcp) {NrPdcpHeader h;headerBytes=packet->PeekHeader(h);sn=h.GetSequenceNumber();}
-    else {NrRlcAmHeader h;packet->PeekHeader(h);if(h.IsDataPdu()) sn=h.GetSequenceNumber().GetValue();}
-    m_events<<Simulator::Now().GetSeconds()<<','<<(pdcp?"PDCP_":"RLC_AM_")<<(tx?"TX":"RX")<<','<<(dl?"DL":"UL")<<','<<rnti<<','<<+lcid<<','<<sn<<','<<packet->GetSize()<<",,\n";
+    uint32_t headerBytes=0;
+    m_events<<Simulator::Now().GetSeconds()<<','<<(pdcp?"PDCP_":"RLC_AM_")<<(tx?"TX":"RX")<<','<<(dl?"DL":"UL")<<','<<rnti<<','<<+lcid<<',';
+    if (pdcp) {NrPdcpHeader h;headerBytes=packet->PeekHeader(h);m_events<<h.GetSequenceNumber();}
+    m_events<<','<<packet->GetSize()<<",,\n";
     if (pdcp && lcid>2) {
         auto& c=m_counts[rnti]; const auto n=packet->GetSize()-headerBytes;
         if(tx) (dl?c.txDl:c.txUl)+=n; else (dl?c.rxDl:c.rxUl)+=n;

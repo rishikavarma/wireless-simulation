@@ -20,7 +20,6 @@
 namespace ns3
 {
 struct RxPacketTraceParams;
-class BentPipePropagationLossModel;
 
 struct SinrSeriesStats
 {
@@ -36,28 +35,16 @@ struct NrPhyMetrics
     SinrSeriesStats ul;
 };
 
-/** Latest PHY report copied onto a Sage tick. Empty until the first report. */
-struct HeldSinr
-{
-    bool haveDl{false};
-    double dlDb{0.0};
-    bool haveUl{false};
-    double ulDb{0.0};
-};
-
 /** Owns NR PHY SINR samples. */
 class NrPhyMetricsCollector : public SimpleRefCount<NrPhyMetricsCollector>
 {
   public:
     ~NrPhyMetricsCollector();
     void Connect(Ptr<NetDevice> ueNrDevice, Ptr<NetDevice> gnbDevice);
-    void SetVisibility(Ptr<BentPipePropagationLossModel> visibility);
     void OpenSinrTraces(const std::string& dlPath, const std::string& ulPath);
-    /** Trace files keep reports inside [start, end]. Held values still update. */
+    /** Trace files keep reports inside [start, end]. */
     void SetRecordWindow(Time start, Time end);
     void CloseTraces();
-    /** Latest downlink and uplink SINR whose reports have already fired. */
-    HeldSinr LatestSinr() const;
     NrPhyMetrics GetMetrics() const;
 
   private:
@@ -71,16 +58,11 @@ class NrPhyMetricsCollector : public SimpleRefCount<NrPhyMetricsCollector>
 
     std::vector<double> m_dlDataDb;
     std::vector<double> m_ulDb;
-    bool m_haveDl{false};
-    double m_dlHeldDb{0.0};
-    bool m_haveUl{false};
-    double m_ulHeldDb{0.0};
     bool m_limitRecord{false};
     Time m_recordStart;
     Time m_recordEnd;
     std::ofstream m_dlTrace;
     std::ofstream m_ulTrace;
-    Ptr<BentPipePropagationLossModel> m_visibility;
 };
 
 } // namespace ns3

@@ -13,15 +13,13 @@
  * pre_act is log2 of the congestion-window change since the previous observation.
  * This simulation has no external Sage action, so that change is TCP's own.
  * A sample is recorded every 5 ms from connection to application stop.
- * Each row also carries the latest downlink and uplink SINR already reported
- * at that tick. A direction stays empty until its first report.
+ * SINR comes from the separate PHY report traces during token construction.
  */
 
 #ifndef SAT_BS_HANDSET_COMMON_UE_METRICS_H
 #define SAT_BS_HANDSET_COMMON_UE_METRICS_H
 
 #include "common/app-protocol.h"
-#include "metrics/phy-metrics.h"
 
 #include "ns3/event-id.h"
 #include "ns3/nstime.h"
@@ -111,7 +109,6 @@ class UeMetrics
     void Start(Ptr<Socket> socket);
     void Stop();
     void OpenTcpTrace(const std::string& path);
-    void SetPhyMetrics(Ptr<NrPhyMetricsCollector> phy);
     /** Keep collector updates, and write rows only inside [start, end]. */
     void SetRecordWindow(Time start, Time end);
 
@@ -168,7 +165,6 @@ class UeMetrics
     uint32_t m_pendingBytes{0}; ///< Accepted TCP bytes still queued or awaiting ACK.
     double m_rttvarUs{0.0};
     double m_minRttUs{0.0};
-    double m_lastRttSampleUs{0.0};
     uint32_t m_rttUpdatesSincePoll{0};
     bool m_haveVar{false};
     uint32_t m_cwndBytes{0};
@@ -202,7 +198,6 @@ class UeMetrics
 
     SageFeatures m_tcp;
     double m_lostNow{0.0};
-    Ptr<NrPhyMetricsCollector> m_phy;
     bool m_limitRecord{false};
     Time m_recordStart;
     Time m_recordEnd;

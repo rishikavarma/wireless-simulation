@@ -2,8 +2,8 @@
 """Retokenize one archived simulation part on a fixed 10 ms grid.
 
 Uses the original run configuration and raw traces, changing only tokenMode
-and tokenFixedS. Existing bucket boundaries keep bucket indices comparable to
-the MinRTT-token dataset. The output is one complete token NPZ per run.
+and tokenFixedS. Supply boundaries fitted on fixed-token training data,
+including base_rtt. The output is one complete token NPZ per run.
 """
 from __future__ import annotations
 
@@ -61,18 +61,18 @@ def tokenize_one(task):
         raise ValueError(f'{run_id} produced no fixed-10 ms tokens')
     observed_names = feature_keys_from_tokens(rows)
     if observed_names != names:
-        raise ValueError(f'{run_id} feature schema differs from MinRTT dataset: '
+        raise ValueError(f'{run_id} feature schema differs from fixed-token calibration: '
                          f'{len(observed_names)} versus {len(names)}')
     values, _ = build_matrix(rows, names, mode='values')
     bucketed = np.empty(values.shape, dtype=np.float32)
     for j, name in enumerate(names):
         plane = values[:, j]
-        if name in ('base_rtt', 'is_udp'):
+        if name == 'is_udp':
             bucketed[:, j] = plane
         else:
             bucketed[:, j] = np.searchsorted(edges[name], plane, side='right')
             bucketed[~np.isfinite(plane), j] = np.nan
-    columns = [name if name in ('base_rtt', 'is_udp') else name + '_bucket'
+    columns = [name if name == 'is_udp' else name + '_bucket'
                for name in names]
     target = out / f'{run_id}.npz'
     temporary = target.with_suffix('.npz.tmp')
@@ -99,7 +99,11 @@ def main():
     schema = json.loads(args.schema.read_text())
     names = schema['source_feature_names']
     edges = json.loads(args.boundaries.read_text())
-    if not set(names) - {'base_rtt', 'is_udp'} <= set(edges):
+    if schema.get('tokenization', {}).get('mode') != 'fixed':
+        raise ValueError('supply a fixed-token calibration schema and boundaries')
+    if 'base_rtt' not in names or 'minrtt' in names or 'min_rtt' in names:
+        raise ValueError('fixed-token schema must contain base_rtt and exclude minrtt')
+    if not set(names) - {'is_udp'} <= set(edges):
         raise ValueError('bucket boundaries do not cover the feature schema')
     run_ids = plan['runs']
     if len(run_ids) != len(set(run_ids)) or not run_ids:

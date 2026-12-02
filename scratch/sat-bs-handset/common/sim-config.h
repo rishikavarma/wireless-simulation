@@ -106,7 +106,6 @@ struct MetricOutputPaths
     std::string sinrUlCsv;
     std::string summaryTxt;
     std::string appTxt;
-    std::string geometryCsv;
 };
 
 ScenarioConfig LoadScenarioConfig(const std::string& path);
