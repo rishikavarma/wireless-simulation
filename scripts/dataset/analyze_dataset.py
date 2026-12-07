@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from dataset_presets import test_replicates
 from dataset_storage import RadioWriter,dataset_metadata
+from simulator_libraries import library_path
 ROOT=Path(__file__).resolve().parents[2]
 RADIO_FEATURES=['pdcp_volume_dl_kB','pdcp_volume_ul_kB','rlc_sdu_delay_dl_us','prbs_dl','prbs_ul',
                 'pdcp_throughput_dl_Mbps','pdcp_throughput_ul_Mbps','sinr_dl_dB','sinr_ul_dB',
@@ -289,9 +290,9 @@ def main():
   if name in ('configs','binary','nrPatch','nrLibrary','internetLibrary','ns3Patch','westwoodPatch'):continue
   snapshot=campaign/'source-snapshot'/name
   assert hashlib.sha256((snapshot if snapshot.exists() else ROOT/name).read_bytes()).hexdigest()==digest,name
- assert hashlib.sha256((ROOT/'ns-3-dev/build/lib/libns3.48-nr-optimized.so').read_bytes()).hexdigest()==source['nrLibrary']
+ assert hashlib.sha256(library_path(ROOT,'nr').read_bytes()).hexdigest()==source['nrLibrary']
  if 'internetLibrary' in source:
-  assert hashlib.sha256((ROOT/'ns-3-dev/build/lib/libns3.48-internet-optimized.so').read_bytes()).hexdigest()==source['internetLibrary']
+  assert hashlib.sha256(library_path(ROOT,'internet').read_bytes()).hexdigest()==source['internetLibrary']
  assert hashlib.sha256((ROOT/'patches/ns3-v3.48-local-ntn.patch').read_bytes()).hexdigest()==source['ns3Patch']
  if 'westwoodPatch' in source:
   assert hashlib.sha256((ROOT/'patches/ns3-v3.48-westwood-lifetime.patch').read_bytes()).hexdigest()==source['westwoodPatch']

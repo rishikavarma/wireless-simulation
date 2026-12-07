@@ -4,6 +4,7 @@ import shutil,argparse,concurrent.futures as cf,copy,hashlib,json,random,re,subp
 from pathlib import Path
 import campaign_config
 import dataset_presets
+from simulator_libraries import library_path
 from experiment_cleanup import clean_experiment, mark_experiment
 ROOT=Path(__file__).resolve().parents[2]
 BIN=ROOT/'ns-3-dev/build/scratch/sat-bs-handset/ns3.48-sat-bs-handset-optimized'
@@ -117,8 +118,8 @@ def run(out,jobs,records=None,verify_sources=True,manifest=None,allow_failures=F
  if verify_sources:
   sources={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in (ROOT/'scratch/sat-bs-handset').rglob('*') if p.is_file() and p.suffix in ('.cc','.h')}
   sources['binary']=hashlib.sha256(BIN.read_bytes()).hexdigest()
-  sources['nrLibrary']=hashlib.sha256((ROOT/'ns-3-dev/build/lib/libns3.48-nr-optimized.so').read_bytes()).hexdigest()
-  sources['internetLibrary']=hashlib.sha256((ROOT/'ns-3-dev/build/lib/libns3.48-internet-optimized.so').read_bytes()).hexdigest()
+  sources['nrLibrary']=hashlib.sha256(library_path(ROOT,'nr').read_bytes()).hexdigest()
+  sources['internetLibrary']=hashlib.sha256(library_path(ROOT,'internet').read_bytes()).hexdigest()
   sources['ns3Patch']=hashlib.sha256((ROOT/'patches/ns3-v3.48-local-ntn.patch').read_bytes()).hexdigest()
   sources['westwoodPatch']=hashlib.sha256((ROOT/'patches/ns3-v3.48-westwood-lifetime.patch').read_bytes()).hexdigest()
   sources['nrPatch']=hashlib.sha256((ROOT/'patches/nr-v5.1-local-ntn.patch').read_bytes()).hexdigest()
