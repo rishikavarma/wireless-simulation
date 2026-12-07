@@ -17,7 +17,7 @@ TRACE_EXPORT_HASHES = {
     'scratch/sat-bs-handset/metrics/phy-metrics.h': 'd2ab28c7861f3432e5aabfb360c883836202216e7d494878712db331b76f5c30',
     'scratch/sat-bs-handset/metrics/radio-telemetry.cc': 'e7335c2f6d7e676f32b78c6289e17d46fd20fad47fbd49c8ed71182cd48f99fd',
     'scratch/sat-bs-handset/metrics/radio-telemetry.h': 'd61b603fc6e2339f34e37124061c986ba6b64be1c5aafa87ea5d26684660392f',
-    'scratch/sat-bs-handset/metrics/ue-metrics.cc': '836db32a8154046c1c605416fb9b397c946bdfe2f1fa98791e4c0151f491064e',
+    'scratch/sat-bs-handset/metrics/ue-metrics.cc': '22cd59475ab0b4a6286da7a0e36ededed016256e4d3340c8fb78fde0f3373a13',
     'scratch/sat-bs-handset/metrics/ue-metrics.h': '89c8f61e340bf4c13b6596712e1b25e945f83898f85743bd3fb5f750dba025a9',
     'scratch/sat-bs-handset/sat-bs-handset.cc': '2fe7832d6b2fdee684aec98385df498825a624c083c9e0ffbfa44425763a786c',
     'scratch/sat-bs-handset/topology/nr-ntn-feeder.cc': '6b7e374cc98dd94aa01d83be08ef00be380aab6373f1c43369d8183a2a718276',

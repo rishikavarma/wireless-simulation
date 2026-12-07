@@ -421,7 +421,8 @@ UeMetrics::Poll()
         if (m_tcpTrace.is_open() && Recording(Simulator::Now()))
         {
             m_tcpTrace << Simulator::Now().GetSeconds();
-            for (int i = 0; i < 70; ++i) m_tcpTrace << ",nan";
+            // The header has 80 metric columns after time_s: 69 here and 11 below.
+            for (int i = 0; i < 69; ++i) m_tcpTrace << ",nan";
             m_tcpTrace << ",nan,nan,nan,nan,nan,nan,nan,nan,nan,nan,nan\n";
         }
     }
