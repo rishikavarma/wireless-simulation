@@ -241,7 +241,11 @@ cd "$NS3_DIR"
 # Examples are optional; leaving them off avoids SQLite-dependent NR example
 # targets that are unrelated to sat-bs-handset.
 ./ns3 configure --disable-examples --build-profile=optimized
-./ns3 build
+if [[ -n "${NS3_BUILD_JOBS:-}" ]]; then
+    ./ns3 build -j "$NS3_BUILD_JOBS"
+else
+    ./ns3 build
+fi
 
 if [[ "$SKIP_VERIFY" -eq 1 ]]; then
     echo "==> Skipping smoke test (--skip-verify)"

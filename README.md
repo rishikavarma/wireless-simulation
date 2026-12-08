@@ -293,6 +293,13 @@ python3 experiments/relay-switch-regression/run.py --out-dir results/relay-switc
 Four additional controls cover fixed-relay operation, a single UE, and short CBR
 and backlogged TCP runs. Use a new output directory after changing the model;
 the runner saves source/binary hashes and rejects a changed experiment on resume.
+Every case checks that the expected switch completes, all UEs keep delivering
+uplink SDUs, and observed uplink arrivals remain within the 100 ns receiver
+boundary tolerance. The preserved 11-case run passed with a maximum arrival
+error of 24 ns (`results/relay-switch-fixed-20261021/summary.json`). Its
+`summary.json`, simulator logs, timing CSVs, exact configs, and manifest are
+under the chosen output directory. SRS is excluded from the phase CSV because
+its control-message trace has no symbol index.
 
 Outputs remain under the chosen directory:
 
@@ -674,8 +681,8 @@ python3 scripts/dataset/run_dataset.py --out-dir results/full-example --run --po
 ```
 
 Collection tools, tests, result/fix write-ups and slide materials outside the
-main workflow are preserved in ignored `local/` folders. Versioned Markdown is
-limited to this README, the experiment explanation and application rate reference.
+main workflow are preserved in ignored `local/` folders. Cluster-specific
+instructions remain in `scripts/tacc/README.md` and `scripts/genai/README.md`.
 
 ## Supported traffic and metrics
 

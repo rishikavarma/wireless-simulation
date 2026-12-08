@@ -148,6 +148,11 @@ def settings(preset='comparison', profile_count=None, replicates=None, design_se
         raise ValueError('full-preset shard/sample sizes must be positive')
     if preset == 'full' and result['windowStride'] < 20:
         raise ValueError('full-preset windows must not overlap: windowStride must be at least 20')
+    if preset == 'full' and result.get('tokenMode') == 'fixed':
+        interval = float(result.get('tokenFixedS', 0.1))
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError('tokenFixedS must be a positive finite interval in seconds')
+        result['tokenFixedS'] = interval
     n_train, n_val, n_test = split_share_counts(
         result['replicates'], result['testFraction'], result['validationFraction'])
     # Legacy RNG-diagnostic path still holds out the final replicate block.
@@ -161,7 +166,7 @@ def settings(preset='comparison', profile_count=None, replicates=None, design_se
             raise ValueError('--target-windows requires the full preset and a positive target')
         if result.get('tokenMode') == 'rtt':
             raise ValueError('--target-windows cannot be planned from variable RTT-sized tokens')
-        tokens_per_run = result.get('observationSeconds', 99) * 10
+        tokens_per_run = round(result.get('observationSeconds', 99) / result['tokenFixedS'])
         windows_per_run = (tokens_per_run - 20) // result['windowStride'] + 1
         result['profileCount'] = max(result['profileCount'], math.ceil(target_windows / (windows_per_run * result['replicates'])))
         result['targetWindows'] = target_windows
@@ -307,7 +312,9 @@ def set_token_mode(cfg, config):
             cfg['output'].update(tokenMode='rtt', tokenRttColumn='pdcp_2xdelay',
                                  tokenRttLock=False, tokenMissingRttS=0.1)
     else:
-        cfg['output'].update(tokenMode='fixed', tokenFixedS=0.1, tokenRttLock=False)
+        cfg['output'].update(tokenMode='fixed',
+                             tokenFixedS=float(config.get('tokenFixedS', 0.1)),
+                             tokenRttLock=False)
 
 
 def expand_profiles(anchors, config):
@@ -439,10 +446,11 @@ def planned_size(config):
     if config.get('tokenMode') == 'rtt':
         return dict(runs=runs, windowStride=config['windowStride'], context=10, future=10,
                     tokenMode='rtt', windows=None, expectedOnly=True, **shares)
-    # Shared fixed 100 ms bins cover 99 seconds; context and future are 10 tokens each.
-    tokens_per_run = config.get('observationSeconds', 99) * 10
+    # Fixed bins cover the measured interval; context and future are 10 tokens each.
+    interval = float(config.get('tokenFixedS', 0.1))
+    tokens_per_run = round(config.get('observationSeconds', 99) / interval)
     windows_per_run = (tokens_per_run - 20) // config['windowStride'] + 1
     return dict(runs=runs, uniqueTimeTokens=runs * tokens_per_run, tokensPerRun=tokens_per_run,
                 windowsPerRun=windows_per_run, windows=runs * windows_per_run,
                 windowStride=config['windowStride'], context=10, future=10,
-                tokenSeconds=0.1, expectedOnly=True, **shares)
+                tokenSeconds=interval, expectedOnly=True, **shares)

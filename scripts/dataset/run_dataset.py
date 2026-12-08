@@ -263,7 +263,7 @@ def main():
  p.add_argument('--replicates',type=int,help='matched RNG repeats per profile; comparison defaults to 4, full to 20')
  p.add_argument('--design-seed',type=int,help='seed for sampling the full-preset configurations')
  p.add_argument('--target-windows',type=int,help='increase the full-preset profile count to reach this many 20-token windows')
- p.add_argument('--token-mode',choices=('rtt','fixed'),help='full preset: RTT-scale tokens (TCP base_rtt / UDP 2x PDCP delay) or fixed 100 ms tokens')
+ p.add_argument('--token-mode',choices=('rtt','fixed'),help='full preset: RTT-scale tokens (TCP base_rtt / UDP 2x PDCP delay) or fixed tokens (tokenFixedS in the design, default 100 ms)')
  p.add_argument('--observation-seconds',type=int,help='full preset: measured interval length, excluding warm-up and drain')
  p.add_argument('--describe',action='store_true',help='print settings and planned size without creating files or running simulations')
  p.add_argument('--run-prefix',default='full',help='unique result prefix for a fresh collection')
