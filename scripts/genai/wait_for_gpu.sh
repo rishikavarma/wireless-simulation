@@ -52,7 +52,11 @@ choose_gpu() {
     util=${util//[[:space:]]/}
     [[ $index =~ ^[0-9]+$ && $used =~ ^[0-9]+$ && $util =~ ^[0-9]+$ ]] || continue
     [[ $GPU_CHOICE == auto || $index == "$GPU_CHOICE" ]] || continue
-    if (( used <= 4096 && util <= 20 )); then
+    # A low-memory process can still belong to another user. Claim only a GPU
+    # with no compute process, then let train.sh recheck utilization at launch.
+    processes=$(nvidia-smi -i "$index" --query-compute-apps=pid \
+      --format=csv,noheader,nounits | sed -n '/^[[:space:]]*[0-9]/p')
+    if (( used <= 4096 && util <= 20 )) && [[ -z $processes ]]; then
       printf '%s\n' "$index"
       return 0
     fi
