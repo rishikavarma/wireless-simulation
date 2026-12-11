@@ -8,7 +8,7 @@ set -euo pipefail
 
 : "${SOURCE_CAMPAIGN:?set SOURCE_CAMPAIGN to a finalized token campaign}"
 : "${OUTPUT_CAMPAIGN:?set OUTPUT_CAMPAIGN to a new UE-only campaign path}"
-REPO=${REPO:-${SLURM_SUBMIT_DIR:?submit from the corresponding campaign source checkout}}
+: "${REPO:?set REPO to the corresponding campaign source checkout}"
 [[ -f "$REPO/scripts/dataset/project_ue_dataset.py" ]] || {
   echo "UE dataset projector missing from $REPO" >&2
   exit 1
