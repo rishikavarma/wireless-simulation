@@ -22,6 +22,8 @@ download() {
   local source=$1 dest=$2 expected=$3
   retry rsync -a --partial --stats -e "$ssh_transport" \
     "tacc-vista:$vista/$source/" "$stage/$dest/"
+  # Interrupted rsync calls can leave hidden, incomplete NPZ temp files.
+  find "$stage/$dest" -type f -name '.*.npz.*' -delete
   [[ -f $stage/$dest/post-complete.json && -f $stage/$dest/training-input-stats.json ]]
   [[ $(find "$stage/$dest" -type f | wc -l) -eq $expected ]]
   echo "$(date -u +'%F %T UTC') downloaded $dest"
@@ -35,8 +37,14 @@ upload() {
     "$stage/$source/training-input-stats.json" \
     "$stage/$source/post-complete.json" | awk '{print $1}')
   while true; do
-    retry rsync -a --partial --stats -e "$ssh_transport" \
+    retry rsync -a --partial --stats --exclude='.*.npz.*' -e "$ssh_transport" \
       "$stage/$source/" "$target:$remote/$dest/"
+    if ! ssh -o BatchMode=yes "$target" \
+      "find $remote/$dest -type f -name '.*.npz.*' -delete"; then
+      echo "$(date -u +'%F %T UTC') could not clean stale rsync files on $host; retrying" >&2
+      sleep 600
+      continue
+    fi
     remote_hash=$(ssh -o BatchMode=yes "$target" \
       "sha256sum $remote/$dest/dataset-index.json $remote/$dest/training-input-stats.json $remote/$dest/post-complete.json" \
       | awk '{print $1}') || remote_hash=
