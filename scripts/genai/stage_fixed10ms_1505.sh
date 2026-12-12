@@ -50,11 +50,11 @@ upload() {
 download windows-random-c10-p10-step1-10 absolute 101 & absolute_pid=$!
 download windows-random-c10-p10-step1-10-delta-buckets delta 52 & delta_pid=$!
 wait "$absolute_pid"
-wait "$delta_pid"
 
 upload genai1 absolute absolute 101 & genai1_pid=$!
 upload genai3 absolute absolute 101 & genai3_pid=$!
 upload genai4 absolute absolute 101 & genai4_pid=$!
+wait "$delta_pid"
 upload genai3 delta absolute-delta-buckets 52 & delta_upload_pid=$!
 wait "$genai1_pid"
 wait "$genai3_pid"
