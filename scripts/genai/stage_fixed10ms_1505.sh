@@ -10,8 +10,8 @@ mkdir -p "$stage/absolute" "$stage/delta"
 
 retry() {
   until "$@"; do
-    echo "$(date -u +'%F %T UTC') transfer failed; retrying in 120 seconds" >&2
-    sleep 120
+    echo "$(date -u +'%F %T UTC') transfer failed; retrying in 600 seconds" >&2
+    sleep 600
   done
 }
 
@@ -42,7 +42,7 @@ upload() {
       break
     fi
     echo "$(date -u +'%F %T UTC') verification failed for $host $dest; retrying" >&2
-    sleep 120
+    sleep 600
   done
   echo "$(date -u +'%F %T UTC') verified $host $dest"
 }
