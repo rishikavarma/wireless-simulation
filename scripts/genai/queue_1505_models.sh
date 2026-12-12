@@ -35,6 +35,11 @@ for mode in smoke full; do
         break
       else
         status=$?
+        if (( status == 76 )); then
+          echo "$mode $model waiting for another queue from this account" >&2
+          sleep 120
+          continue
+        fi
         if (( status != 124 )); then
           echo "$mode $model stopped with exit $status" >&2
           exit "$status"

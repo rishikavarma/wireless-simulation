@@ -42,7 +42,7 @@ bash "$TRAIN_SCRIPT" --gpu 0 --dry-run "${TRAIN_ARGS[@]}" >/dev/null
 LOCK_DIR=${GENAI_LOCK_DIR:-/ssd1/rk32245/locks}
 mkdir -p "$LOCK_DIR"
 exec 9>"$LOCK_DIR/training.lock"
-flock -n 9 || { echo 'another training watcher from this account holds the lock' >&2; exit 1; }
+flock -n 9 || { echo 'another training watcher from this account holds the lock' >&2; exit 76; }
 
 choose_gpu() {
   local index used util
